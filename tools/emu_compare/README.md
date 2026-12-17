@@ -52,6 +52,18 @@ PIXELS_PNG=/tmp/px python3 -I tools/emu_compare/pixels.py random 1 50  # 違っ�
 - CPU では大きすぎる場面 (作業用テクスチャの合計が約 6,000 万画素を超えるもの) は飛ばす
 - 実機の GPU とは補間の丸めなどが違うので、2 つの版が「同じ絵になるか」を比べる道具。実機の画素そのものではない
 
+## 作業用テクスチャの量 (memory.py)
+
+GPU のメモリの使い方は画素では比べられないので、生きている作業用テクスチャの量を数えます (S17)。
+
+```sh
+python3 -I tools/emu_compare/memory.py drag  "$LUMINA_NEW"   # 半径 100 → 900 → 100 とスライダーを動かす
+python3 -I tools/emu_compare/memory.py multi "$LUMINA_NEW"   # 大きさの違うオブジェクト 3 つを毎フレーム描く
+```
+
+- drag: 戻した後に、今の大きさの分 (12 MB 前後) だけになっていること (1.4.3 までは 2.3 GB のまま)
+- multi: 2 フレーム目から「作った数」が増えないこと (作り直していない)
+
 ## 限界
 
 - sweep.py・buttons.py はシェーダそのものは動かさない (シェーダの文が同じことは別に確かめる)。シェーダを変えた版どうしは pixels.py で比べる

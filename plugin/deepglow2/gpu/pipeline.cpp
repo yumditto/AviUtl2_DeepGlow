@@ -430,7 +430,7 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
     if (params.mask && !make_srv(params.mask, mask_srv, L"入力マスク", error)) return false;
     if (!params.edge && params.ibg_mode != 0 && params.ibg && !make_srv(params.ibg, ibg_srv, L"画像ベースグロー", error)) return false;
 
-    pool_.begin_frame();
+    pool_.begin_frame(params.owner);
     base_ = pool_.acquire(canvas.width, canvas.height, kWorkFormat, error);
     if (!base_) return false;
     // キャンバスの段 0 (光の元) は光があるときだけ作る (1.4.0 と同じ。光が無いと「グローの入力」の表示は黒)。
@@ -757,7 +757,7 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
     timer_.end_frame(ctx.Get());
     base_ = canvas0_ = glow_ = streak_ = wide_ = shine_ = nullptr;
     rays_.clear();
-    pool_.trim(kTrimAge);
+    pool_.end_frame(kTrimAge);
     return true;
 }
 

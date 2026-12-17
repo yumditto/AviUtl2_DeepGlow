@@ -9,7 +9,8 @@
 //  非表示条件)・プリセット・シェーダは 1.4.0 の配布物から取り出したものと同じ。C++ 側の計算は、1.4.0 を
 //  疑似 GPU で動かして比べ (tools/emu_compare)、GPU に渡す数値が 1.4.0 とビット単位で同じになるようにしてある。
 //  1.4.3 は見た目を変えない軽量化: 光の元が 0 の所 (オブジェクトの余白など) は読まずに 0 を書く。
-//  出力は 1.4.0 と画素まで同じ (tools/emu_compare/pixels.py で確認)
+//  出力は 1.4.0 と画素まで同じ (tools/emu_compare/pixels.py で確認)。
+//  1.4.4 は、スライダーで大きさが変わるたびに作業用テクスチャが溜まって GPU のメモリがあふれるのを直した版 (S17)
 //  (float の丸め方まで。式の順番を変えるときは emu_compare で確かめること)。
 //----------------------------------------------------------------------------------
 #include <d3d11.h>
@@ -31,13 +32,14 @@
 #include "deepglow/glow_plan.hpp"
 #include "deepglow/mask.hpp"
 #include "deepglow/plan.hpp"
+#include "deepglow/pool_policy.hpp"
 #include "deepglow/presets.hpp"
 #include "gpu/pipeline.hpp"
 #include "log.hpp"
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.4.3"
+#define DG_VERSION L"1.4.4"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -792,6 +794,8 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     Pipeline& gpu = pipeline();
     GlowPassParams gp;
     gp.plan = plan;
+    // 作業用テクスチャの持ち主 = 描くオブジェクト・このエフェクト・個別オブジェクトの番号 (S17)
+    gp.owner = deepglow::pool_owner_key(video->object->id, video->object->effect_id, video->object->index);
     gp.cs = cs;
     gp.threshold = static_cast<float>(rv.threshold);
     gp.threshold_soft = static_cast<float>(threshold_soft.value);

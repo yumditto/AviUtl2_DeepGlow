@@ -7,6 +7,7 @@
 //   present(dst) : base + 光を書き込み先 (広げた後の本体の画像、またはフレームバッファ) に書く
 // どちらも本体の状態を StateGuard で退避・復元する。作業用テクスチャは TexturePool で使い回す
 #include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,7 @@ struct GlowPassParams {
     int shine_div = 2;            // キャンバスの 1/2 (品質「低」は 1/4) で計算する
     GpuPositionMask pmask;        // 位置マスク (on_source のときだけここで使う)
     bool measure = false;         // GPU 時間を測るか
+    std::uint64_t owner = 0;      // 作業用テクスチャの持ち主 (deepglow::pool_owner_key。S17)
 };
 
 struct CompositeParams {

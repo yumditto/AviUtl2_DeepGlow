@@ -451,7 +451,7 @@ class Emu:
         elif t == 'color2': self.w32(it + 16, (int(v) & 0xffffff) | 0xff000000)
         elif t == 'file': self.w64(it + 16, self.new_wstr(v) if v else 0)
 
-    def run_frame(self, settings, w=640, h=360, is_filter=False, time=1.25, index=0):
+    def run_frame(self, settings, w=640, h=360, is_filter=False, time=1.25, index=0, effect_id=77):
         for n, v in self.defaults.items():
             if v is not None: self.set_item(n, v)
         for n, v in settings.items(): self.set_item(n, v)
@@ -468,7 +468,7 @@ class Emu:
         scene = self.alloc(64); self.mu.mem_write(scene, struct.pack('<8i', 1920, 1080, 60, 1, 48000, 0, 0, 0))
         obj = self.alloc(128)
         self.w64(obj, 1); self.w32(obj + 8, int(time * 60)); self.w32(obj + 12, 600); self.wd(obj + 16, time); self.wd(obj + 24, 10.0)
-        self.w32(obj + 32, w); self.w32(obj + 36, h); self.w64(obj + 64, 77); self.w32(obj + 72, 1 if is_filter else 0)
+        self.w32(obj + 32, w); self.w32(obj + 36, h); self.w64(obj + 64, effect_id); self.w32(obj + 72, 1 if is_filter else 0)
         self.w32(obj + 76, 3); self.w32(obj + 80, index); self.w32(obj + 84, 1); self.w32(obj + 96, 3)
         video = self.alloc(0x400)
         self.w64(video, scene); self.w64(video + 8, obj)

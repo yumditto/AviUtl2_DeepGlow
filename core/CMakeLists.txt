@@ -8,6 +8,7 @@ add_library(deepglow_core STATIC
   src/color_space.cpp
   src/effects.cpp
   src/presets.cpp
+  src/pool_policy.cpp
 )
 add_library(deepglow::core ALIAS deepglow_core)
 target_include_directories(deepglow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
