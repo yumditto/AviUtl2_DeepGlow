@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -16,6 +17,7 @@ namespace {
 
 constexpr int kGroup = 8;                // シェーダの numthreads(8, 8, 1)
 constexpr std::uint64_t kTrimAge = 300;  // これだけのフレーム使われない作業用テクスチャは手放す
+constexpr int kSrvCount = 14;            // t0〜t13
 
 // glow.hlsl の cbuffer GlowParams と同じ並び (16 バイト境界)
 struct GlowConstants {
@@ -31,8 +33,26 @@ struct GlowConstants {
     float streak_color[4];
     float tint[4];
     float dirt_m[4], dirt_c[4], dirt_s[4], dirt_p[4];  // レンズダート
+    float rays_color[4];                               // S10
+    float pmask_a[4], pmask_b[4];
+    float cs_p[4];                                     // S11
+    float cs_to[3][4];
+    float cs_from[3][4];
+    float luma_in[4], luma_w[4];
+    float tw_a[4], tw_b[4];
+    float bk0[4], bk1[4];
+    float tex_sz[4];
+    float ray_m[6][4], ray_c[6][4], ray_s[6][4];
+    float shine_a[4], shine_b[4], shine_c[4], shine_d[4], shine_color[4];  // S13
+    float edge_p[4];
+    float fuse_a[4], fuse_b[4], fuse_w[4];             // S14
 };
-static_assert(sizeof(GlowConstants) == 256);
+static_assert(sizeof(GlowConstants) == 960);
+static_assert(offsetof(GlowConstants, rays_color) == 256);
+static_assert(offsetof(GlowConstants, cs_p) == 304);
+static_assert(offsetof(GlowConstants, ray_m) == 528);
+static_assert(offsetof(GlowConstants, shine_a) == 816);
+static_assert(offsetof(GlowConstants, fuse_a) == 912);
 
 bool compile_cs(ID3D11Device* device, const char* entry, ComPtr<ID3D11ComputeShader>& out, std::wstring& error) {
     ComPtr<ID3DBlob> blob, errors;
@@ -66,7 +86,7 @@ void set_size(int out[2], const PoolTexture* t) { set_size(out, t->width, t->hei
 
 void set4(float out[4], const float in[4]) { std::copy(in, in + 4, out); }
 
-// 層の変換を定数に入れる。m は cs_warp なら B、合成なら A
+// 層の変換を定数に入れる。m は cs_warp なら B、合成なら A。sz は cs_warp の (1/作業空間, 1/キャンバス)
 void set_layer(float m[4], float c[4], float sz[4], const Warp& w, const float mat[4], Size canvas) {
     set4(m, mat);
     c[0] = static_cast<float>(canvas.width) * 0.5f;
@@ -75,18 +95,71 @@ void set_layer(float m[4], float c[4], float sz[4], const Warp& w, const float m
     c[3] = w.origin[1];
     sz[0] = 1.0f / static_cast<float>(std::max(w.work.width, 1));  // 層が無いとき (大きさ 0) も割らない
     sz[1] = 1.0f / static_cast<float>(std::max(w.work.height, 1));
-    sz[2] = 1.0f / static_cast<float>(canvas.width);
-    sz[3] = 1.0f / static_cast<float>(canvas.height);
+    sz[2] = 1.0f / static_cast<float>(std::max(canvas.width, 1));
+    sz[3] = 1.0f / static_cast<float>(std::max(canvas.height, 1));
+}
+
+// 合成で層を読む変換: A、中心、段の uv = 段 0 の px × s.xy + s.zw
+void set_read(float m[4], float c[4], float s[4], const GlowLayer& layer, int level, Size canvas) {
+    float unused[4];
+    set_layer(m, c, unused, layer.warp, layer.warp.a, canvas);
+    level_uv_map(layer.pyramid, level, s);
+}
+
+void set_color_space(GlowConstants& c, const ColorSpace& cs) {
+    c.cs_p[0] = static_cast<float>(cs.transfer);
+    c.cs_p[1] = static_cast<float>(cs.gamma);
+    c.cs_p[2] = cs.matrix ? 1.0f : 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            c.cs_to[i][j] = static_cast<float>(cs.to[i][j]);
+            c.cs_from[i][j] = static_cast<float>(cs.from[i][j]);
+        }
+        c.luma_in[i] = static_cast<float>(cs.luma_in[i]);
+        c.luma_w[i] = static_cast<float>(cs.luma_w[i]);
+    }
+}
+
+void set_twinkle(GlowConstants& c, const Twinkle& t, const TwinkleCommon& common) {
+    c.tw_a[0] = std::clamp(t.strength, 0.0f, 1.0f);
+    c.tw_a[1] = t.speed;
+    c.tw_a[2] = std::max(common.cell, 1.0f);
+    c.tw_a[3] = common.seed;
+    c.tw_b[0] = common.time;
+}
+
+void set_pmask(GlowConstants& c, int& flags, const GpuPositionMask& m) {
+    if (m.shape == 0) return;
+    flags |= (std::clamp(m.shape, 0, 3) << 25) | (m.invert ? (1 << 27) : 0);
+    set4(c.pmask_a, m.a);
+    set4(c.pmask_b, m.b);
 }
 
 }  // namespace
 
 struct Pipeline::Pass {
     ID3D11ComputeShader* cs = nullptr;
-    ID3D11ShaderResourceView* srv[6] = {};
+    ID3D11ShaderResourceView* srv[kSrvCount] = {};
     ID3D11UnorderedAccessView* uav[2] = {};
     GlowConstants c{};
     int width = 0, height = 0;  // 実行する大きさ (書く側)
+};
+
+// run_layer の設定
+struct Pipeline::LayerRun {
+    PoolTexture* canvas0 = nullptr;
+    Size canvas;
+    QualityParams q;
+    BlurKernel kernel;
+    ColorSpace cs;
+    float extra_threshold = 0.0f;  // 計算のリニア (0 なら無し)
+    float threshold_soft = 0.0f;
+    const Twinkle* twinkle = nullptr;  // 瞬き (null なら無し)
+    TwinkleCommon tw_common;
+    ChromaticShift ca;
+    int stop_level = 0;            // この段まで足し上げる (段 0 を合成で作るときは 1)
+    PoolTexture** wide = nullptr;  // 広い光 (外側の段だけを足し上げた途中の結果)
+    int* wide_level = nullptr;
 };
 
 Pipeline& pipeline() {
@@ -95,7 +168,7 @@ Pipeline& pipeline() {
 }
 
 bool Pipeline::ensure_device(ID3D11Device* device, std::wstring& error) {
-    if (device_.Get() == device && cs_prefilter_ && cs_down_ && cs_warp_ && cs_blur_ && cs_upcombine_ && cs_composite_)
+    if (device_.Get() == device && cs_prefilter_ && cs_down_ && cs_warp_ && cs_upcombine_ && cs_shine_ && cs_composite_)
         return true;
     *this = Pipeline{};
     device_ = device;
@@ -103,8 +176,8 @@ bool Pipeline::ensure_device(ID3D11Device* device, std::wstring& error) {
     if (!compile_cs(device, "cs_prefilter", cs_prefilter_, error)) return false;
     if (!compile_cs(device, "cs_down", cs_down_, error)) return false;
     if (!compile_cs(device, "cs_warp", cs_warp_, error)) return false;
-    if (!compile_cs(device, "cs_blur", cs_blur_, error)) return false;
     if (!compile_cs(device, "cs_upcombine", cs_upcombine_, error)) return false;
+    if (!compile_cs(device, "cs_shine", cs_shine_, error)) return false;
     if (!compile_cs(device, "cs_composite", cs_composite_, error)) return false;
 
     D3D11_BUFFER_DESC bd{};
@@ -138,134 +211,136 @@ void Pipeline::dispatch(ID3D11DeviceContext* ctx, const Pass& pass) {
     ctx->CSSetConstantBuffers(0, 1, &cb);
     ID3D11SamplerState* s[2] = {lin_border_.Get(), point_border_.Get()};
     ctx->CSSetSamplers(0, 2, s);
-    ctx->CSSetShaderResources(0, 6, pass.srv);
+    ctx->CSSetShaderResources(0, kSrvCount, pass.srv);
     ctx->CSSetUnorderedAccessViews(0, 2, pass.uav, nullptr);
     ctx->Dispatch(static_cast<UINT>(dispatch_count(pass.width, kGroup)), static_cast<UINT>(dispatch_count(pass.height, kGroup)),
                   1);
     // 次のパスで読む側・書く側が入れ替わるので、毎回外す
-    ID3D11ShaderResourceView* no_srv[6] = {};
+    ID3D11ShaderResourceView* no_srv[kSrvCount] = {};
     ID3D11UnorderedAccessView* no_uav[2] = {};
-    ctx->CSSetShaderResources(0, 6, no_srv);
+    ctx->CSSetShaderResources(0, kSrvCount, no_srv);
     ctx->CSSetUnorderedAccessViews(0, 2, no_uav, nullptr);
 }
 
-PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& layer, PoolTexture* canvas0, Size canvas,
-                                const QualityParams& q, float extra_threshold, float threshold_soft, bool gamma_off,
-                                const ChromaticShift& ca, PoolTexture** wide, std::wstring& error) {
-    const int n = static_cast<int>(layer.weights_rgb.size());
+PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& layer, const LayerRun& run, std::wstring& error) {
+    const int n = layer.levels();
     if (n == 0) return nullptr;
+    const Pyramid& pyr = layer.pyramid;
+    if (static_cast<int>(pyr.size.size()) != n) return error = L"計画の段の数が合わない", nullptr;
     const int start = std::clamp(layer.start_level, 0, n - 1);
-    std::vector<PoolTexture*> lv, tmp;  // lv: 段 (縮小 → ぼかした結果), tmp: 横ぼかし → 足し上げた結果
-    for (const auto& s : pyramid_sizes(layer.warp.work, n)) {
-        PoolTexture* a = pool_.acquire(s.width, s.height, kWorkFormat, error);
-        PoolTexture* b = a ? pool_.acquire(s.width, s.height, kWorkFormat, error) : nullptr;
-        if (!a || !b) return nullptr;
-        lv.push_back(a);
-        tmp.push_back(b);
-    }
+    const int top = std::clamp(std::max(start, run.stop_level), 0, n - 1);
+    std::vector<PoolTexture*> lv(static_cast<size_t>(n), nullptr);
 
-    // キャンバスの段 0 → 作業空間 (変換なしなら余白を付けて写すだけ)
-    {
+    // 段 0: 変換なしならキャンバスの段 0 をそのまま使う (S8)。変換ありなら作業空間へ写す
+    if (!layer.warp.stretched) {
+        if (pyr.size[0].width != run.canvas0->width || pyr.size[0].height != run.canvas0->height)
+            return error = L"段 0 の大きさがキャンバスと合わない", nullptr;
+        lv[0] = run.canvas0;
+    } else {
+        lv[0] = pool_.acquire(pyr.size[0].width, pyr.size[0].height, kWorkFormat, error);
+        if (!lv[0]) return nullptr;
         Pass p;
         p.cs = cs_warp_.Get();
-        p.srv[0] = canvas0->srv.Get();
+        p.srv[0] = run.canvas0->srv.Get();
         p.uav[0] = lv[0]->uav.Get();
         set_size(p.c.dst_size, lv[0]);
         p.c.taps = layer.warp.taps;
         p.c.p1[0] = layer.warp.step[0];
         p.c.p1[1] = layer.warp.step[1];
-        set_layer(p.c.l0_m, p.c.l0_c, p.c.l0_s, layer.warp, layer.warp.b, canvas);
-        if (extra_threshold > 0.0f) {
-            // しきい値は sRGB の明るさで指定 → キャンバスの段 0 (リニア) で比べるので直す (ガンマ補正オフならそのまま)
-            const double t = extra_threshold;
+        set_layer(p.c.l0_m, p.c.l0_c, p.c.l0_s, layer.warp, layer.warp.b, run.canvas);
+        if (run.extra_threshold > 0.0f) {
             p.c.flags |= 16;
-            p.c.p0[0] = gamma_off ? extra_threshold
-                                  : static_cast<float>(t <= 0.04045 ? t / 12.92 : std::pow((t + 0.055) / 1.055, 2.4));
-            p.c.p0[1] = threshold_soft;
+            p.c.p0[0] = run.extra_threshold;
+            p.c.p0[1] = run.threshold_soft;
+        }
+        if (run.twinkle && run.twinkle->strength > 0.0f) {
+            p.c.flags |= 32;
+            set_twinkle(p.c, *run.twinkle, run.tw_common);
         }
         p.width = lv[0]->width;
         p.height = lv[0]->height;
         dispatch(ctx, p);
     }
 
-    // 縮小 (2^(段数-1) の倍数に揃えてあるので端数なし)
-    const int down_flags = q.down13 ? 2 : 0;
+    // 縮小 (段は中心に揃えてある。o = 段 i の画素 k に対応する段 i-1 の画素 2k + o のずれ)
+    const int down_flags = run.q.down13 ? 2 : 0;
     for (int i = 1; i < n; ++i) {
-        PoolTexture* from = lv[static_cast<size_t>(i - 1)];
-        PoolTexture* to = lv[static_cast<size_t>(i)];
+        const auto ui = static_cast<size_t>(i);
+        lv[ui] = pool_.acquire(pyr.size[ui].width, pyr.size[ui].height, kWorkFormat, error);
+        if (!lv[ui]) return nullptr;
+        PoolTexture* from = lv[ui - 1];
         Pass p;
         p.cs = cs_down_.Get();
         p.srv[0] = from->srv.Get();
-        p.uav[0] = to->uav.Get();
+        p.uav[0] = lv[ui]->uav.Get();
         set_size(p.c.src_size, from);
-        set_size(p.c.dst_size, to);
+        set_size(p.c.dst_size, lv[ui]);
         p.c.flags = down_flags;
-        p.width = to->width;
-        p.height = to->height;
+        p.c.p1[0] = static_cast<float>(pyr.ox[ui]);
+        p.c.p1[1] = static_cast<float>(pyr.oy[ui]);
+        p.width = lv[ui]->width;
+        p.height = lv[ui]->height;
         dispatch(ctx, p);
+        // ダウンサンプリングで使わない段は、次の段を作ったらすぐ手放す
+        if (i - 1 < start && from != run.canvas0) TexturePool::release(from);
     }
 
-    // 各段のガウス (横: lv → tmp、縦: tmp → lv)。ダウンサンプリングで使わない段は飛ばす
-    for (int i = start; i < n; ++i) {
-        PoolTexture* a = lv[static_cast<size_t>(i)];
-        PoolTexture* b = tmp[static_cast<size_t>(i)];
-        Pass p;
-        p.cs = cs_blur_.Get();
-        set_size(p.c.src_size, a);
-        set_size(p.c.dst_size, a);
-        p.c.taps = q.taps;
-        p.c.p1[2] = static_cast<float>(q.blur_sigma);
-        p.width = a->width;
-        p.height = a->height;
-        p.srv[0] = a->srv.Get();
-        p.uav[0] = b->uav.Get();
-        p.c.p1[0] = 1.0f;
-        p.c.p1[1] = 0.0f;
-        dispatch(ctx, p);
-        p.srv[0] = b->srv.Get();
-        p.uav[0] = a->uav.Get();
-        p.c.p1[0] = 0.0f;
-        p.c.p1[1] = 1.0f;
-        dispatch(ctx, p);
-    }
-
-    // 小さい段から足し上げる (結果は tmp[i]。tmp[start] がこの層のグロー)
-    for (int i = n - 1; i >= start; --i) {
-        PoolTexture* a = lv[static_cast<size_t>(i)];
+    // 小さい段から足し上げる (各段のガウスはここで 2 次元のまま読む。S11)
+    const int wide_at = std::max(top, n - 3);
+    PoolTexture* smaller = nullptr;
+    PoolTexture* wide_tex = nullptr;
+    for (int i = n - 1; i >= top; --i) {
+        const auto ui = static_cast<size_t>(i);
+        PoolTexture* a = lv[ui];
+        PoolTexture* acc = pool_.acquire(a->width, a->height, kWorkFormat, error);
+        if (!acc) return nullptr;
         Pass p;
         p.cs = cs_upcombine_.Get();
         p.srv[0] = a->srv.Get();
-        p.c.flags = q.up_tent ? 2 : 0;
-        if (i < n - 1) {
-            PoolTexture* smaller = tmp[static_cast<size_t>(i + 1)];
+        p.c.flags = run.q.up_tent ? 2 : 0;
+        set4(p.c.bk0, run.kernel.bk0);
+        set4(p.c.bk1, run.kernel.bk1);
+        if (smaller) {
             p.srv[1] = smaller->srv.Get();
             set_size(p.c.src_size, smaller);
             p.c.flags |= 1;
+            // 小さい段の画素の位置 = (この段の画素中心) / 2 - o / 2
+            p.c.l1_c[0] = -0.5f * static_cast<float>(pyr.ox[ui + 1]);
+            p.c.l1_c[1] = -0.5f * static_cast<float>(pyr.oy[ui + 1]);
         }
-        p.uav[0] = tmp[static_cast<size_t>(i)]->uav.Get();
+        p.uav[0] = acc->uav.Get();
         set_size(p.c.dst_size, a);
-        const float pos = i < static_cast<int>(layer.level_pos.size()) ? layer.level_pos[static_cast<size_t>(i)] : 1.0f;
-        if (ca.enabled && pos > 0.0f) {
+        const float pos = i < static_cast<int>(layer.level_pos.size()) ? layer.level_pos[ui] : 1.0f;
+        if (run.ca.enabled && pos > 0.0f) {
             // この段のずれ = 全体のずれ × 段の位置 (芯 0 → 外側 1)
-            p.c.flags |= 4 | (ca.parallel ? 8 : 0);
-            set_layer(p.c.l0_m, p.c.l0_c, p.c.l0_s, layer.warp, layer.warp.a, canvas);
-            if (ca.parallel) {
-                // キャンバスの px → 作業空間の px (A) → uv
+            p.c.flags |= 4 | (run.ca.parallel ? 8 : 0);
+            p.c.l1_c[2] = static_cast<float>(pyr.cx[ui] / a->width);  // この段でのキャンバス中心の uv
+            p.c.l1_c[3] = static_cast<float>(pyr.cy[ui] / a->height);
+            if (run.ca.parallel) {
+                // キャンバスの px → 作業空間の px (A) → この段の px (1/2^i) → uv
                 const float* m = layer.warp.a;
-                p.c.p1[0] = pos * (m[0] * ca.dx + m[1] * ca.dy) / static_cast<float>(layer.warp.work.width);
-                p.c.p1[1] = pos * (m[2] * ca.dx + m[3] * ca.dy) / static_cast<float>(layer.warp.work.height);
+                const float k = std::ldexp(1.0f, -i);
+                p.c.p1[0] = pos * k * (m[0] * run.ca.dx + m[1] * run.ca.dy) / static_cast<float>(a->width);
+                p.c.p1[1] = pos * k * (m[2] * run.ca.dx + m[3] * run.ca.dy) / static_cast<float>(a->height);
             } else {
-                p.c.p1[2] = pos * ca.radial;  // 放射状は作業空間でも同じ率 (A は線形)
+                p.c.p1[2] = pos * run.ca.radial;  // 放射状は段でも同じ率 (A は線形)
             }
         }
-        for (int c = 0; c < 3; ++c) p.c.p0[c] = layer.weights_rgb[static_cast<size_t>(i)][static_cast<size_t>(c)];
+        for (int c = 0; c < 3; ++c) p.c.p0[c] = layer.weights_rgb[ui][static_cast<size_t>(c)];
         p.width = a->width;
         p.height = a->height;
         dispatch(ctx, p);
+        // 使い終わった段と小さい段の足し上げは次へ回す (広い光は残す)
+        if (a != run.canvas0) TexturePool::release(a);
+        if (smaller && smaller != wide_tex) TexturePool::release(smaller);
+        if (run.wide && i == wide_at) wide_tex = acc;
+        smaller = acc;
     }
-    // 広い光 (レンズダート用): 外側の 3 段ぶんだけを足し上げた途中の結果
-    if (wide) *wide = tmp[static_cast<size_t>(std::max(start, n - 3))];
-    return tmp[static_cast<size_t>(start)];
+    if (run.wide) {
+        *run.wide = wide_tex;  // top と同じ段なら結果そのもの
+        if (run.wide_level) *run.wide_level = wide_at;
+    }
+    return smaller;
 }
 
 bool Pipeline::make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what,
@@ -285,7 +360,8 @@ bool Pipeline::make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& 
 
 bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error) {
     prepared_ = false;
-    base_ = glow_ = streak_ = input_ = wide_ = nullptr;
+    base_ = canvas0_ = glow_ = streak_ = wide_ = shine_ = nullptr;
+    rays_.clear();
     if (!src) return error = L"元画像のテクスチャが null", false;
     ComPtr<ID3D11Device> device;
     src->GetDevice(&device);
@@ -293,49 +369,31 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
 
     D3D11_TEXTURE2D_DESC sd{};
     src->GetDesc(&sd);
-    if (sd.SampleDesc.Count != 1) return error = L"元画像がマルチサンプル (未対応)", false;
-    if (!(sd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) return error = L"元画像をシェーダで読めない (SRV 不可)", false;
-    D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
-    vd.Format = typed_format(sd.Format);
-    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    vd.Texture2D.MipLevels = 1;
     ComPtr<ID3D11ShaderResourceView> src_srv;
-    HRESULT hr = device_->CreateShaderResourceView(src, &vd, &src_srv);
-    if (FAILED(hr)) return error = hr_text(L"CreateShaderResourceView(元画像)", hr), false;
+    if (!make_srv(src, src_srv, L"元画像", error)) return false;
 
-    const GlowPlan& plan = params.plan;
+    plan_ = params.plan;
+    cs_ = params.cs;
+    twinkle_ = params.twinkle;
+    shine_cx_ = params.shine_cx;
+    shine_cy_ = params.shine_cy;
+    const GlowPlan& plan = plan_;
     const int sw = static_cast<int>(sd.Width), sh = static_cast<int>(sd.Height);
     const Size canvas = plan.canvas;
     if (canvas.width != sw + 2 * plan.margin || canvas.height != sh + 2 * plan.margin)
         return error = L"計画の大きさと元画像の大きさが合わない", false;
-    const bool any_layer = !plan.main.empty() || !plan.streak.empty();
-    warp_ = plan.main.warp;
-    streak_warp_ = plan.streak.warp;
+    const bool any_light = !plan.main.empty() || !plan.streak.empty() || !plan.rays.empty() || params.shine;
 
-    // 入力マスク (本体の画像リソース) を読むビュー
-    ComPtr<ID3D11ShaderResourceView> mask_srv;
-    if (params.mask) {
-        D3D11_TEXTURE2D_DESC md{};
-        params.mask->GetDesc(&md);
-        if (md.SampleDesc.Count != 1 || !(md.BindFlags & D3D11_BIND_SHADER_RESOURCE))
-            return error = L"入力マスクの画像をシェーダで読めない", false;
-        D3D11_SHADER_RESOURCE_VIEW_DESC mvd{};
-        mvd.Format = typed_format(md.Format);
-        mvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        mvd.Texture2D.MipLevels = 1;
-        hr = device_->CreateShaderResourceView(params.mask, &mvd, &mask_srv);
-        if (FAILED(hr)) return error = hr_text(L"CreateShaderResourceView(入力マスク)", hr), false;
-    }
-
-    ComPtr<ID3D11ShaderResourceView> ibg_srv;
-    if (params.ibg_mode != 0 && params.ibg && !make_srv(params.ibg, ibg_srv, L"画像ベースグロー", error)) return false;
+    ComPtr<ID3D11ShaderResourceView> mask_srv, ibg_srv;
+    if (params.mask && !make_srv(params.mask, mask_srv, L"入力マスク", error)) return false;
+    if (!params.edge && params.ibg_mode != 0 && params.ibg && !make_srv(params.ibg, ibg_srv, L"画像ベースグロー", error)) return false;
 
     pool_.begin_frame();
     base_ = pool_.acquire(canvas.width, canvas.height, kWorkFormat, error);
     if (!base_) return false;
-    PoolTexture* canvas0 = any_layer ? pool_.acquire(canvas.width, canvas.height, kWorkFormat, error) : nullptr;
-    if (any_layer && !canvas0) return false;
-    input_ = canvas0;
+    // キャンバスの段 0 は「表示 = グローの入力」でも使うので、光が無くても作る
+    canvas0_ = pool_.acquire(canvas.width, canvas.height, kWorkFormat, error);
+    if (!canvas0_) return false;
 
     ComPtr<ID3D11DeviceContext> ctx;
     device_->GetImmediateContext(&ctx);
@@ -344,48 +402,120 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         StateGuard guard(ctx.Get(), own_state_.Get());
         guard_mode_ = guard.mode();
 
-        // 前処理: base とキャンバスの段 0
+        // 前処理: base とキャンバスの段 0 (縦横比・角度なしなら、これが丸いグローの段 0 になる。S8)
         Pass pre;
         pre.cs = cs_prefilter_.Get();
         pre.srv[0] = src_srv.Get();
         pre.uav[0] = base_->uav.Get();
-        pre.uav[1] = canvas0 ? canvas0->uav.Get() : nullptr;
+        pre.uav[1] = canvas0_->uav.Get();
         set_size(pre.c.src_size, sw, sh);
         set_size(pre.c.dst_size, canvas.width, canvas.height);
         pre.c.offset[0] = pre.c.offset[1] = plan.margin;
         pre.c.p0[0] = params.threshold;
         pre.c.p0[1] = params.threshold_soft;
         pre.c.p0[2] = params.saturation_bias;
-        pre.c.flags = (std::clamp(params.threshold_mode, 0, 2) << 9) | (params.gamma_off ? 32 : 0);
+        int flags = std::clamp(params.threshold_mode, 0, 2) << 9;
         if (mask_srv) {
             pre.srv[1] = mask_srv.Get();
-            pre.c.flags |= 64 | (params.mask_luma ? 128 : 0) | (params.mask_invert ? 256 : 0);
+            flags |= 64 | (params.mask_luma ? 128 : 0) | (params.mask_invert ? 256 : 0);
             set4(pre.c.l1_m, params.mask_map.m);
             set4(pre.c.l1_c, params.mask_map.c);
             set4(pre.c.l1_s, params.mask_map.s);
         }
-        if (ibg_srv) {
+        if (params.edge) {
+            flags |= (1 << 14) | (std::clamp(params.ibg_mode, 1, 3) << 12);
+            pre.c.edge_p[0] = params.edge_width;
+            pre.c.edge_p[1] = static_cast<float>(std::clamp(params.edge_pos, 0, 2));
+        } else if (ibg_srv) {
             pre.srv[2] = ibg_srv.Get();
-            pre.c.flags |= std::clamp(params.ibg_mode, 0, 3) << 12;
+            flags |= std::clamp(params.ibg_mode, 0, 3) << 12;
             set4(pre.c.l0_m, params.ibg_map.m);
             set4(pre.c.l0_c, params.ibg_map.c);
             set4(pre.c.l0_s, params.ibg_map.s);
         }
+        if (params.pmask.on_source) set_pmask(pre.c, flags, params.pmask);
+        pre.c.flags = flags;
+        set_color_space(pre.c, cs_);
         pre.width = canvas.width;
         pre.height = canvas.height;
         dispatch(ctx.Get(), pre);
         timer_.mark(ctx.Get(), L"前処理");
 
-        if (!plan.main.empty()) {
-            glow_ = run_layer(ctx.Get(), plan.main, canvas0, canvas, plan.quality, 0.0f, 0.0f, params.gamma_off, params.ca, &wide_, error);
+        LayerRun run;
+        run.canvas0 = canvas0_;
+        run.canvas = canvas;
+        run.q = plan.quality;
+        run.kernel = plan.kernel;
+        run.cs = cs_;
+        run.tw_common = params.twinkle;
+        if (any_light && !plan.main.empty()) {
+            LayerRun m = run;
+            m.ca = params.ca;
+            m.stop_level = plan.fuse_level0 ? 1 : 0;
+            m.wide = &wide_;
+            m.wide_level = &wide_level_;
+            glow_ = run_layer(ctx.Get(), plan.main, m, error);
             if (!glow_) return false;
+            glow_level_ = plan.fuse_level0 ? 1 : std::clamp(plan.main.start_level, 0, plan.main.levels() - 1);
             timer_.mark(ctx.Get(), L"グロー");
         }
         if (!plan.streak.empty()) {
-            streak_ = run_layer(ctx.Get(), plan.streak, canvas0, canvas, plan.quality, params.streak_threshold,
-                                params.threshold_soft, params.gamma_off, params.ca, nullptr, error);
+            LayerRun st = run;
+            st.extra_threshold = params.streak_threshold;
+            st.threshold_soft = params.threshold_soft;
+            st.twinkle = &params.streak_twinkle;
+            streak_ = run_layer(ctx.Get(), plan.streak, st, error);
             if (!streak_) return false;
             timer_.mark(ctx.Get(), L"筋");
+        }
+        if (!plan.rays.empty()) {
+            LayerRun rr = run;
+            rr.extra_threshold = params.rays_threshold;
+            rr.threshold_soft = params.threshold_soft;
+            rr.twinkle = &params.rays_twinkle;
+            for (const auto& layer : plan.rays) {
+                PoolTexture* t = run_layer(ctx.Get(), layer, rr, error);
+                if (!t) return false;
+                rays_.push_back(t);
+            }
+            timer_.mark(ctx.Get(), L"光条");
+        }
+        if (params.shine) {
+            // 光芒 (S13): 縮めた大きさで、中心へ向かって読む放射状のぼかしを 3 回重ねる
+            const int div = std::max(params.shine_div, 1);
+            const int w = std::max(1, (canvas.width + div - 1) / div), h = std::max(1, (canvas.height + div - 1) / div);
+            PoolTexture* from = canvas0_;
+            for (int k = 0; k < kShinePasses; ++k) {
+                PoolTexture* to = pool_.acquire(w, h, kWorkFormat, error);
+                if (!to) return false;
+                Pass p;
+                p.cs = cs_shine_.Get();
+                p.srv[0] = from->srv.Get();
+                p.uav[0] = to->uav.Get();
+                set_size(p.c.src_size, from);
+                set_size(p.c.dst_size, to);
+                p.c.taps = kShineTaps;
+                p.c.shine_a[0] = params.shine_cx;
+                p.c.shine_a[1] = params.shine_cy;
+                p.c.shine_a[2] = params.shine_passes[static_cast<size_t>(k)].step;
+                p.c.shine_a[3] = params.shine_passes[static_cast<size_t>(k)].decay;
+                p.c.shine_b[0] = static_cast<float>(canvas.width);
+                p.c.shine_b[1] = static_cast<float>(canvas.height);
+                p.c.shine_b[2] = 1.0f / static_cast<float>(canvas.width);
+                p.c.shine_b[3] = 1.0f / static_cast<float>(canvas.height);
+                if (k == 0 && params.shine_threshold > 0.0f) {
+                    p.c.flags |= 16;
+                    p.c.p0[0] = params.shine_threshold;
+                    p.c.p0[1] = params.threshold_soft;
+                }
+                p.width = w;
+                p.height = h;
+                dispatch(ctx.Get(), p);
+                if (from != canvas0_) TexturePool::release(from);
+                from = to;
+            }
+            shine_ = from;
+            timer_.mark(ctx.Get(), L"光芒");
         }
     }
     prepared_ = true;
@@ -415,6 +545,7 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
     ComPtr<ID3D11ShaderResourceView> dirt_srv;
     if (params.dirt_mode == 2 && params.dirt && !make_srv(params.dirt, dirt_srv, L"レンズダート", error)) return false;
 
+    const GlowPlan& plan = plan_;
     ComPtr<ID3D11DeviceContext> ctx;
     device_->GetImmediateContext(&ctx);
     {
@@ -422,51 +553,118 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
         guard_mode_ = guard.mode();
         const Size canvas{base_->width, base_->height};
         Pass p;
+        GlowConstants& c = p.c;
         p.cs = cs_composite_.Get();
         p.srv[0] = base_->srv.Get();
         p.srv[1] = glow_ ? glow_->srv.Get() : nullptr;  // 光なしなら null (読むと 0)
         p.uav[0] = dst_uav.Get();
-        set_size(p.c.src_size, base_);
-        set_size(p.c.dst_size, base_);
-        p.c.flags = (params.glow_only ? 1 : 0) | (params.blocky ? 4 : 0) | (streak_ ? 8 : 0) | (params.gamma_off ? 32 : 0) |
-                    (std::clamp(params.tint_mode, 0, 2) << 11);
-        set4(p.c.tint, params.tint);
-        p.c.flags |= (std::clamp(params.blend, 0, 2) << 15) | (params.view_input ? (1 << 17) : 0) |
-                     (params.unmult ? 0 : (1 << 18)) | (std::clamp(params.tonemap, 0, 3) << 19) |
-                     (params.dither ? (1 << 21) : 0);
-        p.c.p0[0] = std::clamp(params.source_opacity, 0.0f, 1.0f);
+        set_size(c.src_size, base_);
+        set_size(c.dst_size, base_);
+        set_color_space(c, cs_);
+        int flags = (params.glow_only ? 1 : 0) | (std::clamp(params.tint_mode, 0, 2) << 11);
+        set4(c.tint, params.tint);
+        flags |= (std::clamp(params.blend, 0, 2) << 15) | (params.view_input ? (1 << 17) : 0) | (params.unmult ? 0 : (1 << 18)) |
+                 (std::clamp(params.tonemap, 0, 3) << 19) | (params.dither ? (1 << 21) : 0) |
+                 (std::clamp(params.range, 0, 2) << 28);
+        c.p0[0] = std::clamp(params.source_opacity, 0.0f, 1.0f);
+        c.p0[2] = params.gain;
+        if (params.flicker_source) {
+            flags |= 1 << 30;
+            c.p0[3] = params.source_flicker;
+        }
+        if (!params.pmask.on_source) set_pmask(c, flags, params.pmask);
+
+        // 丸いグロー: 段の uv = 段 0 の px × l0_s.xy + l0_s.zw
+        if (glow_) {
+            set_read(c.l0_m, c.l0_c, c.l0_s, plan.main, glow_level_, canvas);
+            const auto& top = plan.main.pyramid.size[static_cast<size_t>(glow_level_)];
+            c.tex_sz[0] = static_cast<float>(top.width);
+            c.tex_sz[1] = static_cast<float>(top.height);
+            if (plan.fuse_level0) {
+                // 段 0 をここで作る (S14): tex13 = 段 0 (= キャンバスの段 0)、tex1 = 段 1 の足し上げ
+                flags |= 1 << 10;
+                p.srv[13] = canvas0_->srv.Get();
+                const auto& pyr = plan.main.pyramid;
+                c.fuse_a[0] = static_cast<float>(pyr.size[0].width);
+                c.fuse_a[1] = static_cast<float>(pyr.size[0].height);
+                c.fuse_a[2] = -0.5f * static_cast<float>(pyr.ox[1]);
+                c.fuse_a[3] = -0.5f * static_cast<float>(pyr.oy[1]);
+                c.fuse_b[0] = static_cast<float>(pyr.size[1].width);
+                c.fuse_b[1] = static_cast<float>(pyr.size[1].height);
+                c.fuse_b[2] = plan.quality.up_tent ? 1.0f : 0.0f;
+                for (int i = 0; i < 3; ++i) c.fuse_w[i] = plan.main.weights_rgb[0][static_cast<size_t>(i)];
+                set4(c.bk0, plan.kernel.bk0);
+                set4(c.bk1, plan.kernel.bk1);
+            } else if (glow_level_ > 0) {
+                // 縮めた段から: 補間なし (ブロック) か、3 次 B スプラインでなめらかに (S11)
+                flags |= params.blocky ? 4 : (1 << 13);
+            }
+        }
+        if (streak_) {
+            flags |= 8;
+            p.srv[2] = streak_->srv.Get();
+            set_read(c.l1_m, c.l1_c, c.l1_s, plan.streak, plan.streak.start_level, canvas);
+            for (int i = 0; i < 3; ++i) c.streak_color[i] = params.streak_color[i];
+        }
+        const int nr = std::min(static_cast<int>(rays_.size()), kMaxRayLines);
+        if (nr > 0) {
+            flags |= nr << 6;
+            for (int i = 0; i < nr; ++i) {
+                const auto ui = static_cast<size_t>(i);
+                p.srv[6 + i] = rays_[ui]->srv.Get();
+                set_read(c.ray_m[i], c.ray_c[i], c.ray_s[i], plan.rays[ui], plan.rays[ui].start_level, canvas);
+            }
+            for (int i = 0; i < 3; ++i) c.rays_color[i] = params.rays_color[i];
+        }
+        if (shine_) {
+            flags |= 1 << 9;
+            p.srv[12] = shine_->srv.Get();
+            c.shine_c[0] = shine_cx_;
+            c.shine_c[1] = shine_cy_;
+            c.shine_c[2] = std::clamp(params.shine_mura, 0.0f, 1.0f);
+            c.shine_c[3] = std::max(params.shine_mura_count, 1.0f);
+            c.shine_d[0] = params.shine_mura_time;
+            c.shine_d[1] = params.shine_seed;
+            c.shine_d[2] = static_cast<float>(shine_->width);
+            c.shine_d[3] = static_cast<float>(shine_->height);
+            for (int i = 0; i < 3; ++i) c.shine_color[i] = params.shine_color[i];
+        }
         const bool dirt_on = wide_ && (params.dirt_mode == 1 || (params.dirt_mode == 2 && dirt_srv));
         if (dirt_on) {
-            p.c.flags |= (1 << 22) | (params.dirt_mode == 1 ? (1 << 23) : 0);
+            flags |= (1 << 22) | (params.dirt_mode == 1 ? (1 << 23) : 0) | (1 << 14);
             p.srv[4] = dirt_srv.Get();
             p.srv[5] = wide_->srv.Get();
-            set4(p.c.dirt_m, params.dirt_map.m);
-            set4(p.c.dirt_c, params.dirt_map.c);
-            set4(p.c.dirt_s, params.dirt_map.s);
+            float s[4];
+            level_uv_map(plan.main.pyramid, wide_level_, s);
+            set4(c.p1, s);
+            c.tex_sz[2] = static_cast<float>(wide_->width);
+            c.tex_sz[3] = static_cast<float>(wide_->height);
+            set4(c.dirt_m, params.dirt_map.m);
+            set4(c.dirt_c, params.dirt_map.c);
+            set4(c.dirt_s, params.dirt_map.s);
             if (params.dirt_mode == 1) {
                 // 自動生成はキャンバス中心からの位置で作る
-                p.c.dirt_c[0] = static_cast<float>(canvas.width) * 0.5f;
-                p.c.dirt_c[1] = static_cast<float>(canvas.height) * 0.5f;
+                c.dirt_c[0] = static_cast<float>(canvas.width) * 0.5f;
+                c.dirt_c[1] = static_cast<float>(canvas.height) * 0.5f;
             }
-            p.c.dirt_p[0] = params.dirt_strength;
-            p.c.dirt_p[1] = params.dirt_seed;
-            p.c.dirt_p[2] = params.dirt_size;
+            c.dirt_p[0] = params.dirt_strength;
+            c.dirt_p[1] = params.dirt_seed;
+            c.dirt_p[2] = params.dirt_size;
+            if (params.dirt_twinkle.strength > 0.0f) {
+                flags |= 1 << 24;
+                set_twinkle(c, params.dirt_twinkle, twinkle_);
+            }
         }
-        p.c.p0[2] = params.gain;
-        set_layer(p.c.l0_m, p.c.l0_c, p.c.l0_s, warp_, warp_.a, canvas);
-        if (streak_) {
-            set_layer(p.c.l1_m, p.c.l1_c, p.c.l1_s, streak_warp_, streak_warp_.a, canvas);
-            for (int i = 0; i < 3; ++i) p.c.streak_color[i] = params.streak_color[i];
-        }
+        p.srv[3] = params.view_input ? canvas0_->srv.Get() : nullptr;
+        c.flags = flags;
         p.width = base_->width;
         p.height = base_->height;
-        p.srv[2] = streak_ ? streak_->srv.Get() : nullptr;
-        p.srv[3] = (params.view_input && input_) ? input_->srv.Get() : nullptr;
         dispatch(ctx.Get(), p);
         timer_.mark(ctx.Get(), L"書き込み");
     }
     timer_.end_frame(ctx.Get());
-    base_ = glow_ = streak_ = input_ = wide_ = nullptr;
+    base_ = canvas0_ = glow_ = streak_ = wide_ = shine_ = nullptr;
+    rays_.clear();
     pool_.trim(kTrimAge);
     return true;
 }

@@ -1,237 +1,392 @@
 //----------------------------------------------------------------------------------
-//  DeepGlow2 for AviUtl ExEdit2  (S7: レンズダート・画像ベースグロー)
+//  Lumina Glow for AviUtl ExEdit2  (旧称 DeepGlow2)
 //
 //  オブジェクトのフィルタ効果としても、フィルタオブジェクト (画面全体) としても使う。
 //  オブジェクトのときは、光が切れないよう半径に合わせて画像を広げる (余白)。
 //  処理は GPU (gpu/pipeline) で、計画 (段数・重み・余白) は core の make_glow_plan で決める。
+//
+//  1.4.1 は、1.4.0 までのソースが失われたため S7 のソースから作り直した版。設定項目 (名前・範囲・初期値・
+//  非表示条件)・プリセット・シェーダは 1.4.0 の配布物から取り出したものと同じにしてある。C++ 側の計算
+//  (段の大きさ・光条・光芒・出現・ちらつきなど) は作り直しなので、1.4.0 と見た目が少しずれることがある。
 //----------------------------------------------------------------------------------
 #include <d3d11.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "aviutl2_sdk.hpp"
+#include "deepglow/color_space.hpp"
+#include "deepglow/effects.hpp"
 #include "deepglow/glow_plan.hpp"
 #include "deepglow/mask.hpp"
 #include "deepglow/plan.hpp"
+#include "deepglow/presets.hpp"
 #include "gpu/pipeline.hpp"
 #include "log.hpp"
 
 using namespace deepglow::win;
 
+#define DG_VERSION L"1.4.1"
+#define DG_LOG L"[Lumina Glow] "
+
+#ifdef DEEPGLOW_NO_BUTTONS
+#define DG_BUTTON(x)
+#define DG_PRESET(x)
+#else
+#define DG_BUTTON(x) x,
+#define DG_PRESET(x) x,
+#endif
+
 namespace {
 
 bool func_proc_video(FILTER_PROC_VIDEO* video);
+#ifndef DEEPGLOW_NO_BUTTONS
+void apply_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
+void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
+void reset_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR group);
+#endif
 
 //---------------------------------------------------------------------
-//  設定項目 (名前は保存に使われるので、出した後は変えない。グループは AE の Deep Glow 2 に合わせる)
+//  設定項目 (名前は保存に使われるので、出した後は変えない)。
+//  1.4.0 の配布物から取り出した並び・名前・範囲・初期値・非表示条件と同じ。
+//  「キー::表示名」と書くと画面には表示名だけが出る (S12)
 //---------------------------------------------------------------------
 enum View { kFinal = 0, kGlowOnly = 1, kGlowInput = 2 };
+enum CaMode { kCaNone = 0, kCaRadius = 1, kCaShiftRadial = 2, kCaShiftParallel = 3 };
 using Op = FILTER_ITEM_HIDE_RULE::OPERATOR;
 
+constexpr wchar_t kImageFilter[] =
+    L"画像 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff\0すべて (*.*)\0*.*\0";
+
+#ifndef DEEPGLOW_NO_BUTTONS
+auto group_preset = FILTER_ITEM_GROUP(L"プリセット", false);
+#endif
+#ifndef DEEPGLOW_NO_BUTTONS
+FILTER_ITEM_SELECT::ITEM preset_kind_list[] = {{L"標準 (初期値)", 0}, {L"やわらかい光", 1}, {L"ネオン", 2}, {L"明るい所だけ光る", 3}, {L"炎", 4}, {L"アナモルフィック (青い筋)", 5}, {L"夢のような", 6}, {L"レンズの色収差", 7}, {L"シネマ", 8}, {L"キラキラ (光条)", 9}, {L"後光 (光芒)", 10}, {nullptr, 0}};
+#endif
+#ifndef DEEPGLOW_NO_BUTTONS
+auto preset_kind = FILTER_ITEM_SELECT(L"プリセット::種類", 0, preset_kind_list);
+#endif
+#ifndef DEEPGLOW_NO_BUTTONS
+auto preset_apply = FILTER_ITEM_BUTTON(L"プリセット::適用", apply_preset);
+#endif
 auto group_glow = FILTER_ITEM_GROUP(L"グロー");
-FILTER_ITEM_SELECT::ITEM mode_list[] = {{L"指数 (物理的)", 0}, {L"ガウス", 1}, {nullptr, 0}};
-auto glow_mode = FILTER_ITEM_SELECT(L"グローの種類", 0, mode_list);
+FILTER_ITEM_SELECT::ITEM glow_mode_list[] = {{L"指数 (物理的)", 0}, {L"ガウス", 1}, {nullptr, 0}};
+auto glow_mode = FILTER_ITEM_SELECT(L"グロー::種類", 0, glow_mode_list);
 auto radius = FILTER_ITEM_TRACK(L"半径", 100.0, 0.0, 3000.0, 0.1);
-auto exposure = FILTER_ITEM_TRACK(L"露出", 0.0, -10.0, 10.0, 0.01);
-auto falloff = FILTER_ITEM_TRACK(L"減衰", 2.0, 0.5, 4.0, 0.01);
-// R/G/B の半径倍率: 色ごとに光の広がりを変える
-// ※ S5 でトラックバーグループ (FILTER_ITEM_TRACK_GROUP) にしたら本体が起動時に落ちたので、普通のトラックバー 3 つにする
 auto radius_r = FILTER_ITEM_TRACK(L"半径の倍率R", 1.0, 0.0, 4.0, 0.001);
 auto radius_g = FILTER_ITEM_TRACK(L"半径の倍率G", 1.0, 0.0, 4.0, 0.001);
 auto radius_b = FILTER_ITEM_TRACK(L"半径の倍率B", 1.0, 0.0, 4.0, 0.001);
-// 合成モード (S6。S2〜S5 の「出力」は「合成モード」と下の「表示」に分けた)
-FILTER_ITEM_SELECT::ITEM blend_list[] = {{L"加算", 0}, {L"スクリーン", 1}, {L"比較(明)", 2}, {nullptr, 0}};
-auto blend_mode = FILTER_ITEM_SELECT(L"合成モード", 0, blend_list);
-auto hide_falloff = FILTER_ITEM_HIDE_RULE(L"減衰", L"グローの種類", Op::NOT_EQUAL, 0);
-
+auto exposure = FILTER_ITEM_TRACK(L"露出", 0.0, -10.0, 10.0, 0.01);
+auto reveal_amount = FILTER_ITEM_TRACK(L"グロー::出現", 100.0, 0.0, 100.0, 0.1);
+auto falloff = FILTER_ITEM_TRACK(L"減衰", 2.0, 0.5, 4.0, 0.01);
+FILTER_ITEM_SELECT::ITEM blend_mode_list[] = {{L"加算", 0}, {L"スクリーン", 1}, {L"比較(明)", 2}, {nullptr, 0}};
+auto blend_mode = FILTER_ITEM_SELECT(L"合成モード", 0, blend_mode_list);
+auto hide_1 = FILTER_ITEM_HIDE_RULE(L"減衰", L"グロー::種類", Op::NOT_EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_glow = FILTER_ITEM_BUTTON(L"グロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"グロー"); });
+#endif
 auto group_input = FILTER_ITEM_GROUP(L"入力");
 FILTER_ITEM_SELECT::ITEM threshold_mode_list[] = {{L"最大成分", 0}, {L"輝度", 1}, {L"RGBごと", 2}, {nullptr, 0}};
 auto threshold_mode = FILTER_ITEM_SELECT(L"しきい値の種類", 0, threshold_mode_list);
 auto threshold = FILTER_ITEM_TRACK(L"しきい値", 0.0, 0.0, 1.0, 0.001);
 auto threshold_soft = FILTER_ITEM_TRACK(L"しきい値の幅", 0.25, 0.0, 1.0, 0.001);
 auto saturation_bias = FILTER_ITEM_TRACK(L"彩度の偏り", 0.0, -1.0, 1.0, 0.001);
-// 入力マスク: 他のレイヤーの画像のアルファ / 輝度で、光らせる所を限定する
-FILTER_ITEM_SELECT::ITEM mask_list[] = {{L"なし", 0}, {L"アルファ", 1}, {L"輝度", 2}, {nullptr, 0}};
-auto mask_mode = FILTER_ITEM_SELECT(L"入力マスク", 0, mask_list);
+FILTER_ITEM_SELECT::ITEM mask_mode_list[] = {{L"なし", 0}, {L"アルファ", 1}, {L"輝度", 2}, {nullptr, 0}};
+auto mask_mode = FILTER_ITEM_SELECT(L"入力::マスク", 0, mask_mode_list);
 FILTER_ITEM_SELECT::ITEM mask_ref_list[] = {{L"相対 (-1 = 1つ上)", 0}, {L"レイヤー番号", 1}, {nullptr, 0}};
 auto mask_ref = FILTER_ITEM_SELECT(L"マスクのレイヤーの指定", 0, mask_ref_list);
 auto mask_layer = FILTER_ITEM_TRACK(L"マスクのレイヤー", -1.0, -100.0, 999.0, 1.0);
 FILTER_ITEM_SELECT::ITEM mask_pos_list[] = {{L"中央に合わせる", 0}, {L"レイヤーの位置", 1}, {nullptr, 0}};
 auto mask_pos = FILTER_ITEM_SELECT(L"マスクの位置", 0, mask_pos_list);
 auto mask_invert = FILTER_ITEM_CHECK(L"マスクを反転", false);
-auto hide_m1 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤーの指定", L"入力マスク", Op::EQUAL, 0);
-auto hide_m2 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤー", L"入力マスク", Op::EQUAL, 0);
-auto hide_m3 = FILTER_ITEM_HIDE_RULE(L"マスクの位置", L"入力マスク", Op::EQUAL, 0);
-auto hide_m4 = FILTER_ITEM_HIDE_RULE(L"マスクを反転", L"入力マスク", Op::EQUAL, 0);
-
+auto hide_2 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤーの指定", L"入力::マスク", Op::EQUAL, 0);
+auto hide_3 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤー", L"入力::マスク", Op::EQUAL, 0);
+auto hide_4 = FILTER_ITEM_HIDE_RULE(L"マスクの位置", L"入力::マスク", Op::EQUAL, 0);
+auto hide_5 = FILTER_ITEM_HIDE_RULE(L"マスクを反転", L"入力::マスク", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_input = FILTER_ITEM_BUTTON(L"入力::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"入力"); });
+#endif
 auto group_style = FILTER_ITEM_GROUP(L"スタイル");
-FILTER_ITEM_SELECT::ITEM gamma_list[] = {{L"自動 (リニアで計算)", 0}, {L"オフ", 1}, {nullptr, 0}};
-auto gamma = FILTER_ITEM_SELECT(L"ガンマ補正", 0, gamma_list);
 auto aspect = FILTER_ITEM_TRACK(L"縦横比", 1.0, 0.0, 2.0, 0.001);
 auto angle = FILTER_ITEM_TRACK(L"角度", 0.0, -360.0, 360.0, 0.01);
-// 色収差: 生成した光だけにかかる (元画像はそのまま)。Deep Glow 2 と同じく 2 つの仕組み
-//   半径 (True)  : 色ごとに光の広がる半径を変える (R は大きく、B は小さく)。白い光でも層ごとに色が分かれる (指数向き)
-//   ずらし       : 光の R / B の位置をずらす (放射状 / 平行)。一般的なレンズの色収差に近い (Iris 型)。
-//                  芯はずらさず外側の層ほど大きくずらすので、文字は読みやすいまま光のフチだけが虹色になる
-enum CaMode { kCaNone = 0, kCaRadius = 1, kCaShiftRadial = 2, kCaShiftParallel = 3 };
-FILTER_ITEM_SELECT::ITEM ca_list[] = {{L"なし", kCaNone},
-                                      {L"半径 (True)", kCaRadius},
-                                      {L"ずらし (放射状)", kCaShiftRadial},
-                                      {L"ずらし (平行)", kCaShiftParallel},
-                                      {nullptr, 0}};
-auto ca_mode = FILTER_ITEM_SELECT(L"色収差", kCaNone, ca_list);
-auto ca_strength = FILTER_ITEM_TRACK(L"色収差の強さ", 30.0, 0.0, 200.0, 0.1);  // 半径: %
-auto ca_shift = FILTER_ITEM_TRACK(L"色収差のずれ", 10.0, 0.0, 200.0, 0.1);     // ずらし: px
+FILTER_ITEM_SELECT::ITEM ca_mode_list[] = {{L"なし", 0}, {L"半径 (True)", 1}, {L"ずらし (放射状)", 2}, {L"ずらし (平行)", 3}, {nullptr, 0}};
+auto ca_mode = FILTER_ITEM_SELECT(L"色収差", 0, ca_mode_list);
+auto ca_strength = FILTER_ITEM_TRACK(L"色収差の強さ", 30.0, 0.0, 200.0, 0.1);
+auto ca_shift = FILTER_ITEM_TRACK(L"色収差のずれ", 10.0, 0.0, 200.0, 0.1);
 auto ca_angle = FILTER_ITEM_TRACK(L"色収差の角度", 0.0, -360.0, 360.0, 0.01);
-auto hide_ca1 = FILTER_ITEM_HIDE_RULE(L"色収差の強さ", L"色収差", Op::NOT_EQUAL, kCaRadius);
-auto hide_ca2 = FILTER_ITEM_HIDE_RULE(L"色収差のずれ", L"色収差", Op::LESS, kCaShiftRadial);
-auto hide_ca3 = FILTER_ITEM_HIDE_RULE(L"色収差の角度", L"色収差", Op::NOT_EQUAL, kCaShiftParallel);
-// ティント: 乗算・マルチカラーは段 (芯 → 外側) ごとの色、オーバーレイ・カラー化は光全体にかける
-FILTER_ITEM_SELECT::ITEM tint_list[] = {{L"なし", 0},       {L"乗算", 1},         {L"オーバーレイ", 2},
-                                        {L"カラー化", 3},   {L"マルチカラー", 4}, {nullptr, 0}};
-auto tint_mode = FILTER_ITEM_SELECT(L"ティント", 0, tint_list);
+auto hide_6 = FILTER_ITEM_HIDE_RULE(L"色収差の強さ", L"色収差", Op::NOT_EQUAL, 1);
+auto hide_7 = FILTER_ITEM_HIDE_RULE(L"色収差のずれ", L"色収差", Op::LESS, 2);
+auto hide_8 = FILTER_ITEM_HIDE_RULE(L"色収差の角度", L"色収差", Op::NOT_EQUAL, 3);
+FILTER_ITEM_SELECT::ITEM tint_mode_list[] = {{L"なし", 0}, {L"乗算", 1}, {L"オーバーレイ", 2}, {L"カラー化", 3}, {L"マルチカラー", 4}, {nullptr, 0}};
+auto tint_mode = FILTER_ITEM_SELECT(L"ティント", 0, tint_mode_list);
 auto tint_color = FILTER_ITEM_COLOR(L"ティントの色", 0, PIXEL_RGBA::FROM_CODE(0xff9a3c));
-// 1 つの項目に非表示条件は 1 つだけ (S5 で 2 つ付けた版は本体が起動時に落ちた原因の候補)
-auto hide_t1 = FILTER_ITEM_HIDE_RULE(L"ティントの色", L"ティント", Op::GREATER, 3);  // マルチカラーでは使わない
-#ifdef DEEPGLOW_PROBE_COLORLIST
-// 確認用: 色リスト (FILTER_ITEM_COLOR_LIST) を本体が読めるか
-auto tint_gradient = FILTER_ITEM_COLOR_LIST<8>(L"ティントのグラデーション", FILTER_ITEM_COLOR_LIST_FLAG::USE_POSITION,
-                                               PIXEL_RGBA::FROM_CODE(0xffffff), PIXEL_RGBA::FROM_CODE(0xffb040),
-                                               PIXEL_RGBA::FROM_CODE(0xff3010));
-const bool g_gradient_positions = [] {
-    tint_gradient.value[0].position = 0;
-    tint_gradient.value[1].position = 5000;
-    tint_gradient.value[2].position = 10000;
-    return true;
-}();
-auto hide_t3 = FILTER_ITEM_HIDE_RULE(L"ティントのグラデーション", L"ティント", Op::NOT_EQUAL, 4);
-#else
-// マルチカラーは 芯 → 中間 → 外側 の 3 色 (色リストは本体の版によって読めないことがあるため使わない)
+auto hide_9 = FILTER_ITEM_HIDE_RULE(L"ティントの色", L"ティント", Op::GREATER, 3);
 auto tint_inner = FILTER_ITEM_COLOR(L"芯の色", 0, PIXEL_RGBA::FROM_CODE(0xffffff));
 auto tint_middle = FILTER_ITEM_COLOR(L"中間の色", 0, PIXEL_RGBA::FROM_CODE(0xffb040));
 auto tint_outer = FILTER_ITEM_COLOR(L"外側の色", 0, PIXEL_RGBA::FROM_CODE(0xff3010));
 auto tint_middle_pos = FILTER_ITEM_TRACK(L"中間の位置", 0.5, 0.0, 1.0, 0.001);
-auto hide_g1 = FILTER_ITEM_HIDE_RULE(L"芯の色", L"ティント", Op::NOT_EQUAL, 4);
-auto hide_g2 = FILTER_ITEM_HIDE_RULE(L"中間の色", L"ティント", Op::NOT_EQUAL, 4);
-auto hide_g3 = FILTER_ITEM_HIDE_RULE(L"外側の色", L"ティント", Op::NOT_EQUAL, 4);
-auto hide_g4 = FILTER_ITEM_HIDE_RULE(L"中間の位置", L"ティント", Op::NOT_EQUAL, 4);
-#endif
+auto hide_10 = FILTER_ITEM_HIDE_RULE(L"芯の色", L"ティント", Op::NOT_EQUAL, 4);
+auto hide_11 = FILTER_ITEM_HIDE_RULE(L"中間の色", L"ティント", Op::NOT_EQUAL, 4);
+auto hide_12 = FILTER_ITEM_HIDE_RULE(L"外側の色", L"ティント", Op::NOT_EQUAL, 4);
+auto hide_13 = FILTER_ITEM_HIDE_RULE(L"中間の位置", L"ティント", Op::NOT_EQUAL, 4);
 auto tint_strength = FILTER_ITEM_TRACK(L"ティントの強さ", 1.0, 0.0, 1.0, 0.001);
-auto hide_t4 = FILTER_ITEM_HIDE_RULE(L"ティントの強さ", L"ティント", Op::EQUAL, 0);
-
-// アナモルフィックの筋: 丸いグローとは別に、細長い光を色付きで足す
+auto hide_14 = FILTER_ITEM_HIDE_RULE(L"ティントの強さ", L"ティント", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_style = FILTER_ITEM_BUTTON(L"スタイル::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"スタイル"); });
+#endif
 auto group_streak = FILTER_ITEM_GROUP(L"アナモルフィック", false);
-auto streak_on = FILTER_ITEM_CHECK(L"筋を出す", false);
-auto streak_strength = FILTER_ITEM_TRACK(L"筋の強さ", 0.0, -10.0, 10.0, 0.01);
-auto streak_length = FILTER_ITEM_TRACK(L"筋の長さ", 3.0, 0.1, 20.0, 0.01);
-auto streak_thickness = FILTER_ITEM_TRACK(L"筋の太さ", 0.35, 0.0, 1.0, 0.001);
-auto streak_angle = FILTER_ITEM_TRACK(L"筋の角度", 0.0, -360.0, 360.0, 0.01);
-auto streak_color = FILTER_ITEM_COLOR(L"筋の色", 0, PIXEL_RGBA::FROM_CODE(0x4a8cff));
-auto streak_threshold = FILTER_ITEM_TRACK(L"筋のしきい値", 0.5, 0.0, 1.0, 0.001);
-auto hide_s1 = FILTER_ITEM_HIDE_RULE(L"筋の強さ", L"筋を出す", Op::EQUAL, 0);
-auto hide_s2 = FILTER_ITEM_HIDE_RULE(L"筋の長さ", L"筋を出す", Op::EQUAL, 0);
-auto hide_s3 = FILTER_ITEM_HIDE_RULE(L"筋の太さ", L"筋を出す", Op::EQUAL, 0);
-auto hide_s4 = FILTER_ITEM_HIDE_RULE(L"筋の角度", L"筋を出す", Op::EQUAL, 0);
-auto hide_s5 = FILTER_ITEM_HIDE_RULE(L"筋の色", L"筋を出す", Op::EQUAL, 0);
-auto hide_s6 = FILTER_ITEM_HIDE_RULE(L"筋のしきい値", L"筋を出す", Op::EQUAL, 0);
-
+auto streak_on = FILTER_ITEM_CHECK(L"筋::有効", false);
+auto streak_strength = FILTER_ITEM_TRACK(L"筋::強さ", 0.0, -10.0, 10.0, 0.01);
+auto streak_length = FILTER_ITEM_TRACK(L"筋::長さ", 3.0, 0.1, 20.0, 0.01);
+auto streak_thickness = FILTER_ITEM_TRACK(L"筋::太さ", 0.35, 0.0, 1.0, 0.001);
+auto streak_angle = FILTER_ITEM_TRACK(L"筋::角度", 0.0, -360.0, 360.0, 0.01);
+auto streak_color = FILTER_ITEM_COLOR(L"筋::色", 0, PIXEL_RGBA::FROM_CODE(0x4a8cff));
+auto streak_threshold = FILTER_ITEM_TRACK(L"筋::しきい値", 0.5, 0.0, 1.0, 0.001);
+auto streak_twinkle = FILTER_ITEM_TRACK(L"筋::瞬き", 0.0, 0.0, 100.0, 0.1);
+auto streak_twinkle_speed = FILTER_ITEM_TRACK(L"筋::瞬きの速さ", 3.0, 0.1, 30.0, 0.01);
+auto hide_15 = FILTER_ITEM_HIDE_RULE(L"筋::強さ", L"筋::有効", Op::EQUAL, 0);
+auto hide_16 = FILTER_ITEM_HIDE_RULE(L"筋::長さ", L"筋::有効", Op::EQUAL, 0);
+auto hide_17 = FILTER_ITEM_HIDE_RULE(L"筋::太さ", L"筋::有効", Op::EQUAL, 0);
+auto hide_18 = FILTER_ITEM_HIDE_RULE(L"筋::角度", L"筋::有効", Op::EQUAL, 0);
+auto hide_19 = FILTER_ITEM_HIDE_RULE(L"筋::色", L"筋::有効", Op::EQUAL, 0);
+auto hide_20 = FILTER_ITEM_HIDE_RULE(L"筋::しきい値", L"筋::有効", Op::EQUAL, 0);
+auto hide_21 = FILTER_ITEM_HIDE_RULE(L"筋::瞬き", L"筋::有効", Op::EQUAL, 0);
+auto hide_22 = FILTER_ITEM_HIDE_RULE(L"筋::瞬きの速さ", L"筋::有効", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_streak = FILTER_ITEM_BUTTON(L"アナモルフィック::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"アナモルフィック"); });
+#endif
+auto group_rays = FILTER_ITEM_GROUP(L"光条", false);
+auto rays_on = FILTER_ITEM_CHECK(L"光条::有効", false);
+FILTER_ITEM_SELECT::ITEM rays_count_list[] = {{L"4 本", 4}, {L"6 本", 6}, {L"8 本", 8}, {L"12 本", 12}, {nullptr, 0}};
+auto rays_count = FILTER_ITEM_SELECT(L"光条::本数", 6, rays_count_list);
+auto rays_strength = FILTER_ITEM_TRACK(L"光条::強さ", 0.0, -10.0, 10.0, 0.01);
+auto rays_length = FILTER_ITEM_TRACK(L"光条::長さ", 4.0, 0.1, 20.0, 0.01);
+auto rays_thickness = FILTER_ITEM_TRACK(L"光条::太さ", 0.5, 0.0, 1.0, 0.001);
+auto rays_falloff = FILTER_ITEM_TRACK(L"光条::減衰", 2.75, 0.5, 4.0, 0.01);
+auto rays_angle = FILTER_ITEM_TRACK(L"光条::角度", 0.0, -360.0, 360.0, 0.01);
+auto rays_short = FILTER_ITEM_TRACK(L"光条::短い方の長さ", 100.0, 0.0, 100.0, 0.1);
+auto rays_color = FILTER_ITEM_COLOR(L"光条::色", 0, PIXEL_RGBA::FROM_CODE(0xffffff));
+auto rays_threshold = FILTER_ITEM_TRACK(L"光条::しきい値", 0.6, 0.0, 1.0, 0.001);
+auto hide_23 = FILTER_ITEM_HIDE_RULE(L"光条::本数", L"光条::有効", Op::EQUAL, 0);
+auto hide_24 = FILTER_ITEM_HIDE_RULE(L"光条::強さ", L"光条::有効", Op::EQUAL, 0);
+auto hide_25 = FILTER_ITEM_HIDE_RULE(L"光条::長さ", L"光条::有効", Op::EQUAL, 0);
+auto hide_26 = FILTER_ITEM_HIDE_RULE(L"光条::太さ", L"光条::有効", Op::EQUAL, 0);
+auto hide_27 = FILTER_ITEM_HIDE_RULE(L"光条::角度", L"光条::有効", Op::EQUAL, 0);
+auto hide_28 = FILTER_ITEM_HIDE_RULE(L"光条::短い方の長さ", L"光条::有効", Op::EQUAL, 0);
+auto hide_29 = FILTER_ITEM_HIDE_RULE(L"光条::色", L"光条::有効", Op::EQUAL, 0);
+auto hide_30 = FILTER_ITEM_HIDE_RULE(L"光条::しきい値", L"光条::有効", Op::EQUAL, 0);
+auto hide_31 = FILTER_ITEM_HIDE_RULE(L"光条::減衰", L"光条::有効", Op::EQUAL, 0);
+auto rays_twinkle = FILTER_ITEM_TRACK(L"光条::瞬き", 0.0, 0.0, 100.0, 0.1);
+auto rays_twinkle_speed = FILTER_ITEM_TRACK(L"光条::瞬きの速さ", 3.0, 0.1, 30.0, 0.01);
+auto hide_32 = FILTER_ITEM_HIDE_RULE(L"光条::瞬き", L"光条::有効", Op::EQUAL, 0);
+auto hide_33 = FILTER_ITEM_HIDE_RULE(L"光条::瞬きの速さ", L"光条::有効", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_rays = FILTER_ITEM_BUTTON(L"光条::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"光条"); });
+#endif
+auto group_shine = FILTER_ITEM_GROUP(L"光芒", false);
+auto shine_on = FILTER_ITEM_CHECK(L"光芒::有効", false);
+auto shine_strength = FILTER_ITEM_TRACK(L"光芒::強さ", 0.0, -10.0, 10.0, 0.01);
+auto shine_length = FILTER_ITEM_TRACK(L"光芒::長さ", 50.0, 0.0, 95.0, 0.1);
+auto shine_decay = FILTER_ITEM_TRACK(L"光芒::減衰", 2.0, 0.0, 10.0, 0.01);
+auto shine_x = FILTER_ITEM_TRACK(L"光芒::X", 0.0, -10000.0, 10000.0, 0.1);
+auto shine_y = FILTER_ITEM_TRACK(L"光芒::Y", 0.0, -10000.0, 10000.0, 0.1);
+auto shine_color = FILTER_ITEM_COLOR(L"光芒::色", 0, PIXEL_RGBA::FROM_CODE(0xffffff));
+auto shine_threshold = FILTER_ITEM_TRACK(L"光芒::しきい値", 0.5, 0.0, 1.0, 0.001);
+auto shine_mura = FILTER_ITEM_TRACK(L"光芒::ムラ", 50.0, 0.0, 100.0, 0.1);
+auto shine_mura_count = FILTER_ITEM_TRACK(L"光芒::ムラの細かさ", 120.0, 8.0, 720.0, 1.0);
+auto shine_mura_speed = FILTER_ITEM_TRACK(L"光芒::ムラの速さ", 0.5, 0.0, 10.0, 0.01);
+auto shine_seed = FILTER_ITEM_TRACK(L"光芒::シード", 0.0, 0.0, 999.0, 1.0);
+auto hide_34 = FILTER_ITEM_HIDE_RULE(L"光芒::強さ", L"光芒::有効", Op::EQUAL, 0);
+auto hide_35 = FILTER_ITEM_HIDE_RULE(L"光芒::長さ", L"光芒::有効", Op::EQUAL, 0);
+auto hide_36 = FILTER_ITEM_HIDE_RULE(L"光芒::減衰", L"光芒::有効", Op::EQUAL, 0);
+auto hide_37 = FILTER_ITEM_HIDE_RULE(L"光芒::X", L"光芒::有効", Op::EQUAL, 0);
+auto hide_38 = FILTER_ITEM_HIDE_RULE(L"光芒::Y", L"光芒::有効", Op::EQUAL, 0);
+auto hide_39 = FILTER_ITEM_HIDE_RULE(L"光芒::色", L"光芒::有効", Op::EQUAL, 0);
+auto hide_40 = FILTER_ITEM_HIDE_RULE(L"光芒::しきい値", L"光芒::有効", Op::EQUAL, 0);
+auto hide_41 = FILTER_ITEM_HIDE_RULE(L"光芒::ムラ", L"光芒::有効", Op::EQUAL, 0);
+auto hide_42 = FILTER_ITEM_HIDE_RULE(L"光芒::ムラの細かさ", L"光芒::有効", Op::EQUAL, 0);
+auto hide_43 = FILTER_ITEM_HIDE_RULE(L"光芒::ムラの速さ", L"光芒::有効", Op::EQUAL, 0);
+auto hide_44 = FILTER_ITEM_HIDE_RULE(L"光芒::シード", L"光芒::有効", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_shine = FILTER_ITEM_BUTTON(L"光芒::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"光芒"); });
+#endif
 auto group_quality = FILTER_ITEM_GROUP(L"品質", false);
-FILTER_ITEM_SELECT::ITEM quality_list[] = {{L"低", 0}, {L"標準", 1}, {L"高", 2}, {nullptr, 0}};
-auto blur_quality = FILTER_ITEM_SELECT(L"ぼかしの品質", 1, quality_list);
+FILTER_ITEM_SELECT::ITEM blur_quality_list[] = {{L"低", 0}, {L"標準", 1}, {L"高", 2}, {nullptr, 0}};
+auto blur_quality = FILTER_ITEM_SELECT(L"品質::ぼかし", 1, blur_quality_list);
 FILTER_ITEM_SELECT::ITEM downsample_list[] = {{L"なし", 0}, {L"1/2", 1}, {L"1/4", 2}, {L"1/8", 3}, {nullptr, 0}};
 auto downsample = FILTER_ITEM_SELECT(L"ダウンサンプリング", 0, downsample_list);
 FILTER_ITEM_SELECT::ITEM upscale_list[] = {{L"なめらか", 0}, {L"ブロック", 1}, {nullptr, 0}};
 auto upscale = FILTER_ITEM_SELECT(L"拡大の補間", 0, upscale_list);
 auto expand = FILTER_ITEM_CHECK(L"画像を広げる", true);
-auto hide_upscale = FILTER_ITEM_HIDE_RULE(L"拡大の補間", L"ダウンサンプリング", Op::EQUAL, 0);
-// 画像を広げられるのはオブジェクトのときだけ (フィルタオブジェクトは画像サイズを変えられない)
-auto hide_expand = FILTER_ITEM_HIDE_RULE(L"画像を広げる", L"filter", Op::EQUAL, 1);
-
-// 画像ベースグロー (S7): 光の元を別の画像 (画像ファイル / 別のレイヤー) にする・掛ける・足す
-constexpr wchar_t kImageFilter[] =
-    L"画像 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff\0すべて (*.*)\0*.*\0";
+auto hide_45 = FILTER_ITEM_HIDE_RULE(L"拡大の補間", L"ダウンサンプリング", Op::EQUAL, 0);
+auto expand_amount = FILTER_ITEM_TRACK(L"広げる量", 100.0, 0.0, 100.0, 0.1);
+auto hide_46 = FILTER_ITEM_HIDE_RULE(L"画像を広げる", L"filter", Op::EQUAL, 1);
+auto hide_47 = FILTER_ITEM_HIDE_RULE(L"広げる量", L"filter", Op::EQUAL, 1);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_quality = FILTER_ITEM_BUTTON(L"品質::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"品質"); });
+#endif
 auto group_ibg = FILTER_ITEM_GROUP(L"画像ベースグロー", false);
-FILTER_ITEM_SELECT::ITEM ibg_src_list[] = {{L"このオブジェクト", 0}, {L"画像ファイル", 1}, {L"別のレイヤー", 2}, {nullptr, 0}};
-auto ibg_source = FILTER_ITEM_SELECT(L"光の元", 0, ibg_src_list);
-auto ibg_file = FILTER_ITEM_FILE(L"光の元の画像", L"", kImageFilter);
+FILTER_ITEM_SELECT::ITEM ibg_source_list[] = {{L"このオブジェクト", 0}, {L"このオブジェクトの輪郭", -1}, {L"画像ファイル", 1}, {L"別のレイヤー", 2}, {nullptr, 0}};
+auto ibg_source = FILTER_ITEM_SELECT(L"光の元", 0, ibg_source_list);
+auto ibg_file = FILTER_ITEM_FILE(L"光の元::画像", L"", kImageFilter);
 FILTER_ITEM_SELECT::ITEM ibg_ref_list[] = {{L"相対 (-1 = 1つ上)", 0}, {L"レイヤー番号", 1}, {nullptr, 0}};
-auto ibg_ref = FILTER_ITEM_SELECT(L"光の元のレイヤーの指定", 0, ibg_ref_list);
-auto ibg_layer = FILTER_ITEM_TRACK(L"光の元のレイヤー", -1.0, -100.0, 999.0, 1.0);
+auto ibg_ref = FILTER_ITEM_SELECT(L"光の元::レイヤーの指定", 0, ibg_ref_list);
+auto ibg_layer = FILTER_ITEM_TRACK(L"光の元::レイヤー", -1.0, -100.0, 999.0, 1.0);
 FILTER_ITEM_SELECT::ITEM ibg_pos_list[] = {{L"中央に合わせる", 0}, {L"全体を覆う", 1}, {L"レイヤーの位置", 2}, {nullptr, 0}};
-auto ibg_pos = FILTER_ITEM_SELECT(L"光の元の位置", 0, ibg_pos_list);
-auto ibg_scale = FILTER_ITEM_TRACK(L"光の元の拡大率", 100.0, 1.0, 1000.0, 0.1);
+auto ibg_pos = FILTER_ITEM_SELECT(L"光の元::位置", 0, ibg_pos_list);
+auto ibg_scale = FILTER_ITEM_TRACK(L"光の元::拡大率", 100.0, 1.0, 1000.0, 0.1);
 FILTER_ITEM_SELECT::ITEM ibg_mix_list[] = {{L"置き換え", 1}, {L"乗算", 2}, {L"加算", 3}, {nullptr, 0}};
-auto ibg_mix = FILTER_ITEM_SELECT(L"光の元の混ぜ方", 1, ibg_mix_list);
-auto hide_i1 = FILTER_ITEM_HIDE_RULE(L"光の元の画像", L"光の元", Op::NOT_EQUAL, 1);
-auto hide_i2 = FILTER_ITEM_HIDE_RULE(L"光の元のレイヤーの指定", L"光の元", Op::LESS, 2);
-auto hide_i3 = FILTER_ITEM_HIDE_RULE(L"光の元のレイヤー", L"光の元", Op::LESS, 2);
-auto hide_i4 = FILTER_ITEM_HIDE_RULE(L"光の元の位置", L"光の元", Op::EQUAL, 0);
-auto hide_i5 = FILTER_ITEM_HIDE_RULE(L"光の元の拡大率", L"光の元", Op::EQUAL, 0);
-auto hide_i6 = FILTER_ITEM_HIDE_RULE(L"光の元の混ぜ方", L"光の元", Op::EQUAL, 0);
-
-// レンズダート (S7): 広い光にレンズの汚れの模様を掛けて足す
+auto ibg_mix = FILTER_ITEM_SELECT(L"光の元::混ぜ方", 1, ibg_mix_list);
+auto edge_width = FILTER_ITEM_TRACK(L"光の元::輪郭の太さ", 3.0, 0.5, 50.0, 0.1);
+FILTER_ITEM_SELECT::ITEM edge_pos_list[] = {{L"内側", 0}, {L"中央", 1}, {L"外側", 2}, {nullptr, 0}};
+auto edge_pos = FILTER_ITEM_SELECT(L"光の元::輪郭の位置", 1, edge_pos_list);
+auto hide_48 = FILTER_ITEM_HIDE_RULE(L"光の元::画像", L"光の元", Op::NOT_EQUAL, 1);
+auto hide_49 = FILTER_ITEM_HIDE_RULE(L"光の元::レイヤーの指定", L"光の元", Op::LESS, 2);
+auto hide_50 = FILTER_ITEM_HIDE_RULE(L"光の元::レイヤー", L"光の元", Op::LESS, 2);
+auto hide_51 = FILTER_ITEM_HIDE_RULE(L"光の元::位置", L"光の元", Op::LESS, 1);
+auto hide_52 = FILTER_ITEM_HIDE_RULE(L"光の元::拡大率", L"光の元", Op::LESS, 1);
+auto hide_53 = FILTER_ITEM_HIDE_RULE(L"光の元::混ぜ方", L"光の元", Op::EQUAL, 0);
+auto hide_54 = FILTER_ITEM_HIDE_RULE(L"光の元::輪郭の太さ", L"光の元", Op::NOT_EQUAL, -1);
+auto hide_55 = FILTER_ITEM_HIDE_RULE(L"光の元::輪郭の位置", L"光の元", Op::NOT_EQUAL, -1);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_ibg = FILTER_ITEM_BUTTON(L"画像ベースグロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"画像ベースグロー"); });
+#endif
 auto group_dirt = FILTER_ITEM_GROUP(L"レンズダート", false);
-FILTER_ITEM_SELECT::ITEM dirt_list[] = {{L"なし", 0}, {L"自動生成", 1}, {L"画像ファイル", 2}, {nullptr, 0}};
-auto dirt_mode = FILTER_ITEM_SELECT(L"レンズダート", 0, dirt_list);
-auto dirt_file = FILTER_ITEM_FILE(L"ダートの画像", L"", kImageFilter);
-auto dirt_strength = FILTER_ITEM_TRACK(L"ダートの強さ", 1.0, 0.0, 10.0, 0.01);
-auto dirt_scale = FILTER_ITEM_TRACK(L"ダートの拡大率", 100.0, 10.0, 1000.0, 0.1);
-auto dirt_seed = FILTER_ITEM_TRACK(L"ダートの種", 0.0, 0.0, 999.0, 1.0);
-auto hide_d1 = FILTER_ITEM_HIDE_RULE(L"ダートの画像", L"レンズダート", Op::NOT_EQUAL, 2);
-auto hide_d2 = FILTER_ITEM_HIDE_RULE(L"ダートの強さ", L"レンズダート", Op::EQUAL, 0);
-auto hide_d3 = FILTER_ITEM_HIDE_RULE(L"ダートの拡大率", L"レンズダート", Op::EQUAL, 0);
-auto hide_d4 = FILTER_ITEM_HIDE_RULE(L"ダートの種", L"レンズダート", Op::NOT_EQUAL, 1);
-
-// 出力 (S6): Deep Glow 2 の View / Source Opacity / Unmult と、トーンマッピング・ディザ
+FILTER_ITEM_SELECT::ITEM dirt_mode_list[] = {{L"なし", 0}, {L"自動生成", 1}, {L"画像ファイル", 2}, {nullptr, 0}};
+auto dirt_mode = FILTER_ITEM_SELECT(L"レンズダート::種類", 0, dirt_mode_list);
+auto dirt_file = FILTER_ITEM_FILE(L"レンズダート::画像", L"", kImageFilter);
+auto dirt_strength = FILTER_ITEM_TRACK(L"レンズダート::強さ", 1.0, 0.0, 10.0, 0.01);
+auto dirt_scale = FILTER_ITEM_TRACK(L"レンズダート::拡大率", 100.0, 10.0, 1000.0, 0.1);
+auto dirt_seed = FILTER_ITEM_TRACK(L"レンズダート::シード", 0.0, 0.0, 999.0, 1.0);
+auto dirt_twinkle = FILTER_ITEM_TRACK(L"レンズダート::瞬き", 0.0, 0.0, 100.0, 0.1);
+auto dirt_twinkle_speed = FILTER_ITEM_TRACK(L"レンズダート::瞬きの速さ", 2.0, 0.1, 30.0, 0.01);
+auto hide_56 = FILTER_ITEM_HIDE_RULE(L"レンズダート::画像", L"レンズダート::種類", Op::NOT_EQUAL, 2);
+auto hide_57 = FILTER_ITEM_HIDE_RULE(L"レンズダート::強さ", L"レンズダート::種類", Op::EQUAL, 0);
+auto hide_58 = FILTER_ITEM_HIDE_RULE(L"レンズダート::拡大率", L"レンズダート::種類", Op::EQUAL, 0);
+auto hide_59 = FILTER_ITEM_HIDE_RULE(L"レンズダート::シード", L"レンズダート::種類", Op::NOT_EQUAL, 1);
+auto hide_60 = FILTER_ITEM_HIDE_RULE(L"レンズダート::瞬き", L"レンズダート::種類", Op::EQUAL, 0);
+auto hide_61 = FILTER_ITEM_HIDE_RULE(L"レンズダート::瞬きの速さ", L"レンズダート::種類", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_dirt = FILTER_ITEM_BUTTON(L"レンズダート::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"レンズダート"); });
+#endif
+auto group_flicker = FILTER_ITEM_GROUP(L"ちらつき", false);
+FILTER_ITEM_SELECT::ITEM flicker_type_list[] = {{L"なし", 0}, {L"なめらか (炎・ろうそく)", 1}, {L"点滅 (ネオン管)", 2}, {nullptr, 0}};
+auto flicker_type = FILTER_ITEM_SELECT(L"ちらつき::種類", 0, flicker_type_list);
+auto flicker_strength = FILTER_ITEM_TRACK(L"ちらつき::強さ", 50.0, 0.0, 100.0, 0.1);
+auto flicker_speed = FILTER_ITEM_TRACK(L"ちらつき::速さ", 8.0, 0.1, 60.0, 0.01);
+auto flicker_seed = FILTER_ITEM_TRACK(L"ちらつき::シード", 0.0, 0.0, 999.0, 1.0);
+auto flicker_source = FILTER_ITEM_CHECK(L"元画像もちらつかせる", false);
+auto flicker_per_object = FILTER_ITEM_CHECK(L"個別オブジェクトごとに変える", true);
+auto hide_62 = FILTER_ITEM_HIDE_RULE(L"ちらつき::強さ", L"ちらつき::種類", Op::EQUAL, 0);
+auto hide_63 = FILTER_ITEM_HIDE_RULE(L"ちらつき::速さ", L"ちらつき::種類", Op::EQUAL, 0);
+auto hide_64 = FILTER_ITEM_HIDE_RULE(L"ちらつき::シード", L"ちらつき::種類", Op::EQUAL, 0);
+auto hide_65 = FILTER_ITEM_HIDE_RULE(L"元画像もちらつかせる", L"ちらつき::種類", Op::EQUAL, 0);
+auto hide_66 = FILTER_ITEM_HIDE_RULE(L"個別オブジェクトごとに変える", L"ちらつき::種類", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_flicker = FILTER_ITEM_BUTTON(L"ちらつき::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"ちらつき"); });
+#endif
+auto group_twinkle = FILTER_ITEM_GROUP(L"瞬き", false);
+auto twinkle_cell = FILTER_ITEM_TRACK(L"瞬き::細かさ", 64.0, 4.0, 2000.0, 0.1);
+auto twinkle_seed = FILTER_ITEM_TRACK(L"瞬き::シード", 0.0, 0.0, 999.0, 1.0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_twinkle = FILTER_ITEM_BUTTON(L"瞬き::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"瞬き"); });
+#endif
+auto group_pmask = FILTER_ITEM_GROUP(L"位置マスク", false);
+FILTER_ITEM_SELECT::ITEM pmask_shape_list[] = {{L"なし", 0}, {L"線形", 1}, {L"円形", 2}, {L"長方形", 3}, {nullptr, 0}};
+auto pmask_shape = FILTER_ITEM_SELECT(L"位置マスク::形", 0, pmask_shape_list);
+FILTER_ITEM_SELECT::ITEM pmask_target_list[] = {{L"出た光", 0}, {L"光の元", 1}, {nullptr, 0}};
+auto pmask_target = FILTER_ITEM_SELECT(L"位置マスク::掛ける所", 0, pmask_target_list);
+auto pmask_x = FILTER_ITEM_TRACK(L"位置マスク::X", 0.0, -10000.0, 10000.0, 0.1);
+auto pmask_y = FILTER_ITEM_TRACK(L"位置マスク::Y", 0.0, -10000.0, 10000.0, 0.1);
+auto pmask_w = FILTER_ITEM_TRACK(L"位置マスク::幅", 400.0, 1.0, 20000.0, 0.1);
+auto pmask_h = FILTER_ITEM_TRACK(L"位置マスク::高さ", 400.0, 1.0, 20000.0, 0.1);
+auto pmask_angle = FILTER_ITEM_TRACK(L"位置マスク::角度", 0.0, -360.0, 360.0, 0.01);
+auto pmask_blur = FILTER_ITEM_TRACK(L"位置マスク::ぼかし", 100.0, 0.0, 5000.0, 0.1);
+auto pmask_strength = FILTER_ITEM_TRACK(L"位置マスク::強さ", 100.0, 0.0, 100.0, 0.1);
+auto pmask_invert = FILTER_ITEM_CHECK(L"位置マスク::反転", false);
+auto hide_67 = FILTER_ITEM_HIDE_RULE(L"位置マスク::掛ける所", L"位置マスク::形", Op::EQUAL, 0);
+auto hide_68 = FILTER_ITEM_HIDE_RULE(L"位置マスク::X", L"位置マスク::形", Op::EQUAL, 0);
+auto hide_69 = FILTER_ITEM_HIDE_RULE(L"位置マスク::Y", L"位置マスク::形", Op::EQUAL, 0);
+auto hide_70 = FILTER_ITEM_HIDE_RULE(L"位置マスク::幅", L"位置マスク::形", Op::LESS, 2);
+auto hide_71 = FILTER_ITEM_HIDE_RULE(L"位置マスク::高さ", L"位置マスク::形", Op::LESS, 2);
+auto hide_72 = FILTER_ITEM_HIDE_RULE(L"位置マスク::角度", L"位置マスク::形", Op::EQUAL, 0);
+auto hide_73 = FILTER_ITEM_HIDE_RULE(L"位置マスク::ぼかし", L"位置マスク::形", Op::EQUAL, 0);
+auto hide_74 = FILTER_ITEM_HIDE_RULE(L"位置マスク::強さ", L"位置マスク::形", Op::EQUAL, 0);
+auto hide_75 = FILTER_ITEM_HIDE_RULE(L"位置マスク::反転", L"位置マスク::形", Op::EQUAL, 0);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_pmask = FILTER_ITEM_BUTTON(L"位置マスク::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"位置マスク"); });
+#endif
 auto group_output = FILTER_ITEM_GROUP(L"出力");
-FILTER_ITEM_SELECT::ITEM view_list[] = {{L"最終結果", kFinal}, {L"グローのみ", kGlowOnly}, {L"グローの入力", kGlowInput}, {nullptr, 0}};
-auto view = FILTER_ITEM_SELECT(L"表示", kFinal, view_list);
+FILTER_ITEM_SELECT::ITEM view_list[] = {{L"最終結果", 0}, {L"グローのみ", 1}, {L"グローの入力", 2}, {nullptr, 0}};
+auto view = FILTER_ITEM_SELECT(L"表示", 0, view_list);
 auto source_opacity = FILTER_ITEM_TRACK(L"元画像の不透明度", 100.0, 0.0, 100.0, 0.1);
+FILTER_ITEM_SELECT::ITEM light_range_list[] = {{L"両方", 0}, {L"外側だけ", 1}, {L"内側だけ", 2}, {nullptr, 0}};
+auto light_range = FILTER_ITEM_SELECT(L"光の出る範囲", 0, light_range_list);
 auto unmult = FILTER_ITEM_CHECK(L"アンマルチ", true);
 FILTER_ITEM_SELECT::ITEM tonemap_list[] = {{L"なし", 0}, {L"ソフト", 1}, {L"フィルミック", 2}, {L"シネマ", 3}, {nullptr, 0}};
 auto tonemap = FILTER_ITEM_SELECT(L"トーンマッピング", 0, tonemap_list);
 auto dither = FILTER_ITEM_CHECK(L"ディザ", true);
-
-auto group_diag = FILTER_ITEM_GROUP(L"診断", false);
-auto diag_log = FILTER_ITEM_CHECK(L"診断ログ", false);
-auto measure_gpu = FILTER_ITEM_CHECK(L"GPU時間計測", false);
-
-void* items[] = {&group_glow,    &glow_mode,   &radius,       &radius_r,     &radius_g,    &radius_b,    &exposure,    &falloff,     &blend_mode,
-                 &hide_falloff,  &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias,
-                 &mask_mode,     &mask_ref,    &mask_layer,   &mask_pos,     &mask_invert, &hide_m1,
-                 &hide_m2,       &hide_m3,     &hide_m4,      &group_style,  &gamma,       &aspect,
-                 &angle,         &ca_mode,     &ca_strength,  &ca_shift,     &ca_angle,    &hide_ca1,
-                 &hide_ca2,      &hide_ca3,
-                 &tint_mode,     &tint_color,  &hide_t1,
-#ifdef DEEPGLOW_PROBE_COLORLIST
-                 &tint_gradient, &hide_t3,
-#else
-                 &tint_inner,    &tint_middle, &tint_outer,   &tint_middle_pos, &hide_g1,   &hide_g2,
-                 &hide_g3,       &hide_g4,
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_output = FILTER_ITEM_BUTTON(L"出力::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"出力"); });
 #endif
-                 &tint_strength, &hide_t4,         &group_streak, &streak_on,   &streak_strength, &streak_length, &streak_thickness,
-                 &streak_angle,  &streak_color, &streak_threshold, &hide_s1,     &hide_s2,      &hide_s3,
-                 &hide_s4,       &hide_s5,     &hide_s6,      &group_quality, &blur_quality, &downsample,   &upscale,     &expand,
-                 &hide_upscale,  &hide_expand,
-                 &group_ibg,     &ibg_source,  &ibg_file,     &ibg_ref,      &ibg_layer,   &ibg_pos,
-                 &ibg_scale,     &ibg_mix,     &hide_i1,      &hide_i2,      &hide_i3,     &hide_i4,
-                 &hide_i5,       &hide_i6,
-                 &group_dirt,    &dirt_mode,   &dirt_file,    &dirt_strength, &dirt_scale, &dirt_seed,
-                 &hide_d1,       &hide_d2,     &hide_d3,      &hide_d4,      &group_output, &view,         &source_opacity, &unmult,   &tonemap,
-                 &dither,        &group_diag,  &diag_log,     &measure_gpu, nullptr};
+auto group_cs = FILTER_ITEM_GROUP(L"色空間", false);
+FILTER_ITEM_SELECT::ITEM cs_input_list[] = {{L"sRGB", 0}, {L"Rec.709 (ガンマ 2.4)", 1}, {L"Display P3", 2}, {L"Rec.2020 (ガンマ 2.4)", 3}, {L"リニア (sRGB の原色)", 4}, {L"変換しない (値のまま計算)", 5}, {nullptr, 0}};
+auto cs_input = FILTER_ITEM_SELECT(L"色空間::入力", 0, cs_input_list);
+FILTER_ITEM_SELECT::ITEM cs_work_list[] = {{L"入力と同じ", 0}, {L"Rec.2020 (リニア)", 1}, {L"ACEScg (リニア)", 2}, {nullptr, 0}};
+auto cs_work = FILTER_ITEM_SELECT(L"色空間::計算", 0, cs_work_list);
+auto hide_76 = FILTER_ITEM_HIDE_RULE(L"色空間::計算", L"色空間::入力", Op::EQUAL, 5);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto reset_cs = FILTER_ITEM_BUTTON(L"色空間::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"色空間"); });
+#endif
+auto group_diag = FILTER_ITEM_GROUP(L"診断", false);
+auto diag_log = FILTER_ITEM_CHECK(L"診断::ログ", false);
+auto measure_gpu = FILTER_ITEM_CHECK(L"GPU時間計測", false);
+#ifndef DEEPGLOW_NO_BUTTONS
+auto dump_settings = FILTER_ITEM_BUTTON(L"設定をログに出す", dump_settings_cb);
+#endif
+
+void* items[] = {
+    DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_BUTTON(&preset_apply) &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b,
+    &exposure, &reveal_amount, &falloff, &blend_mode, &hide_1, DG_BUTTON(&reset_glow) &group_input, &threshold_mode,
+    &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref, &mask_layer, &mask_pos, &mask_invert,
+    &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input) &group_style, &aspect, &angle, &ca_mode, &ca_strength,
+    &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8, &tint_mode, &tint_color, &hide_9, &tint_inner, &tint_middle,
+    &tint_outer, &tint_middle_pos, &hide_10, &hide_11, &hide_12, &hide_13, &tint_strength, &hide_14, DG_BUTTON(&reset_style)
+    &group_streak, &streak_on, &streak_strength, &streak_length, &streak_thickness, &streak_angle, &streak_color,
+    &streak_threshold, &streak_twinkle, &streak_twinkle_speed, &hide_15, &hide_16, &hide_17, &hide_18, &hide_19,
+    &hide_20, &hide_21, &hide_22, DG_BUTTON(&reset_streak) &group_rays, &rays_on, &rays_count, &rays_strength, &rays_length,
+    &rays_thickness, &rays_falloff, &rays_angle, &rays_short, &rays_color, &rays_threshold, &hide_23, &hide_24,
+    &hide_25, &hide_26, &hide_27, &hide_28, &hide_29, &hide_30, &hide_31, &rays_twinkle, &rays_twinkle_speed,
+    &hide_32, &hide_33, DG_BUTTON(&reset_rays) &group_shine, &shine_on, &shine_strength, &shine_length, &shine_decay, &shine_x,
+    &shine_y, &shine_color, &shine_threshold, &shine_mura, &shine_mura_count, &shine_mura_speed, &shine_seed,
+    &hide_34, &hide_35, &hide_36, &hide_37, &hide_38, &hide_39, &hide_40, &hide_41, &hide_42, &hide_43, &hide_44,
+    DG_BUTTON(&reset_shine) &group_quality, &blur_quality, &downsample, &upscale, &expand, &hide_45, &expand_amount, &hide_46,
+    &hide_47, DG_BUTTON(&reset_quality) &group_ibg, &ibg_source, &ibg_file, &ibg_ref, &ibg_layer, &ibg_pos, &ibg_scale,
+    &ibg_mix, &edge_width, &edge_pos, &hide_48, &hide_49, &hide_50, &hide_51, &hide_52, &hide_53, &hide_54, &hide_55,
+    DG_BUTTON(&reset_ibg) &group_dirt, &dirt_mode, &dirt_file, &dirt_strength, &dirt_scale, &dirt_seed, &dirt_twinkle,
+    &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59, &hide_60, &hide_61, DG_BUTTON(&reset_dirt) &group_flicker,
+    &flicker_type, &flicker_strength, &flicker_speed, &flicker_seed, &flicker_source, &flicker_per_object, &hide_62,
+    &hide_63, &hide_64, &hide_65, &hide_66, DG_BUTTON(&reset_flicker) &group_twinkle, &twinkle_cell, &twinkle_seed,
+    DG_BUTTON(&reset_twinkle) &group_pmask, &pmask_shape, &pmask_target, &pmask_x, &pmask_y, &pmask_w, &pmask_h, &pmask_angle,
+    &pmask_blur, &pmask_strength, &pmask_invert, &hide_67, &hide_68, &hide_69, &hide_70, &hide_71, &hide_72,
+    &hide_73, &hide_74, &hide_75, DG_BUTTON(&reset_pmask) &group_output, &view, &source_opacity, &light_range, &unmult,
+    &tonemap, &dither, DG_BUTTON(&reset_output) &group_cs, &cs_input, &cs_work, &hide_76, DG_BUTTON(&reset_cs) &group_diag, &diag_log,
+    &measure_gpu, DG_BUTTON(&dump_settings) nullptr};
 
 FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_FILTER,
-    L"DeepGlow2",
-    L"光",
-    L"DeepGlow2 for AviUtl2 version 0.6.0 (S7: レンズダート・画像ベースグロー)",
+    L"Lumina Glow",
+    L"光効果",
+    L"Lumina Glow for AviUtl2 version " DG_VERSION,
     items,
     func_proc_video,
     nullptr,  // 音声は扱わない
@@ -244,26 +399,214 @@ std::unordered_map<std::int64_t, std::wstring> g_last_diag;  // エフェクト�
 std::set<std::wstring> g_logged_errors;                       // 同じエラーは 1 回だけ出す
 
 void log_error_once(const std::wstring& message) {
-    if (g_logged_errors.insert(message).second) log_error(L"[DeepGlow2] %ls", message.c_str());
+    if (g_logged_errors.insert(message).second) log_error(DG_LOG L"%ls", message.c_str());
 }
 
+//---------------------------------------------------------------------
+//  ボタン (S9): プリセット・初期値に戻す・設定をログに出す。
+//  本体の「設定項目の値を文字列で書く」機能 (エイリアスファイルと同じ書式) を使う。
+//  書式は本体の版で違うことがあるので、今の値の書き方に合わせ、だめなら別の書き方も試す
+//---------------------------------------------------------------------
+struct Header {
+    LPCWSTR type;
+    LPCWSTR name;
+};
+
+struct ItemInfo {
+    std::wstring key;    // 設定名 (保存に使われる名前)
+    std::wstring type;   // track2 / check / color2 / select / file
+    std::wstring group;  // 属するグループの名前
+    double def = 0.0;    // 初期値 (トラックバー・チェック・選択・色のコード)
+    double step = 1.0;
+    const FILTER_ITEM_SELECT::ITEM* list = nullptr;
+};
+
+// 設定一覧を、本体が値を書き換える前 (読み込み時) に写しておく
+std::vector<ItemInfo> snapshot_items() {
+    std::vector<ItemInfo> out;
+    std::wstring group;
+    for (void** p = items; *p; ++p) {
+        const auto* h = static_cast<const Header*>(*p);
+        const std::wstring type = h->type;
+        if (type == L"group") {
+            group = h->name;
+            continue;
+        }
+        ItemInfo info{h->name, type, group, 0.0, 1.0, nullptr};
+        if (type == L"track2") {
+            const auto* t = static_cast<const FILTER_ITEM_TRACK*>(*p);
+            info.def = t->value;
+            info.step = t->step;
+        } else if (type == L"check") {
+            info.def = static_cast<const FILTER_ITEM_CHECK*>(*p)->value ? 1.0 : 0.0;
+        } else if (type == L"color2") {
+            const auto* c = static_cast<const FILTER_ITEM_COLOR*>(*p);
+            info.def = static_cast<double>((c->value.r << 16) | (c->value.g << 8) | c->value.b);
+        } else if (type == L"select") {
+            const auto* s = static_cast<const FILTER_ITEM_SELECT*>(*p);
+            info.def = s->value;
+            info.list = s->list;
+        } else if (type != L"file") {
+            continue;  // ボタン・非表示条件は値を持たない
+        }
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+const std::vector<ItemInfo> g_items = snapshot_items();
+
+#ifndef DEEPGLOW_NO_BUTTONS
+const ItemInfo* find_item(const std::wstring& key) {
+    for (const auto& i : g_items)
+        if (i.key == key) return &i;
+    return nullptr;
+}
+
+struct WriteResult {
+    int ok = 0;
+    std::vector<std::wstring> failed;
+};
+
+// 1 項目を書く。value は「書きたい値」の正規の形 (トラックバー: 数、チェック: 0/1、色: 16 進、選択: 選択肢の名前か値)
+void write_item(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const ItemInfo& it, const std::wstring& value,
+                WriteResult& r) {
+    const char* cur_raw = edit->get_object_item_value ? edit->get_object_item_value(object, effect, it.key.c_str()) : nullptr;
+    const std::string cur = cur_raw ? cur_raw : "";
+    const std::string v8 = deepglow::to_utf8(value);
+    std::vector<std::string> tries;
+    double num = 0.0;
+    if (it.type == L"track2") {
+        if (!deepglow::parse_number(v8, num)) num = it.def;
+        tries.push_back(deepglow::format_track(num, cur, it.step));
+        tries.push_back(deepglow::format_fixed(num, deepglow::decimals_for_step(it.step)));
+    } else if (it.type == L"check") {
+        const bool on = v8 == "1" || v8 == "true";
+        tries.push_back(on ? "1" : "0");
+    } else if (it.type == L"color2") {
+        unsigned rgb = 0;
+        if (!deepglow::parse_color(v8, rgb)) rgb = static_cast<unsigned>(it.def);
+        tries.push_back(deepglow::format_color(rgb, cur));
+        tries.push_back(deepglow::format_color(rgb, ""));
+    } else if (it.type == L"select") {
+        // 選択肢の名前 → 値。今の値が数なら数で、名前なら名前で書く
+        int sel = static_cast<int>(it.def);
+        std::wstring name;
+        bool found = false;
+        for (auto* o = it.list; o && o->name; ++o) {
+            if (value == o->name || (deepglow::parse_number(v8, num) && static_cast<int>(num) == o->value)) {
+                sel = o->value;
+                name = o->name;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            for (auto* o = it.list; o && o->name; ++o)
+                if (o->value == sel) name = o->name;
+        const std::string as_num = std::to_string(sel), as_name = deepglow::to_utf8(name);
+        double dummy = 0.0;
+        if (deepglow::parse_number(cur, dummy)) tries = {as_num, as_name};
+        else tries = {as_name, as_num};
+    } else {
+        tries.push_back(v8);
+    }
+    for (const auto& t : tries) {
+        if (edit->set_object_item_value && edit->set_object_item_value(object, effect, it.key.c_str(), t.c_str())) {
+            ++r.ok;
+            return;
+        }
+    }
+    r.failed.push_back(it.key + L" (今の値: \"" + deepglow::from_utf8(cur) + L"\" / 書こうとした値: \"" +
+                       deepglow::from_utf8(tries.empty() ? std::string() : tries.front()) + L"\")");
+}
+
+std::wstring default_text(const ItemInfo& it) {
+    if (it.type == L"track2") return deepglow::from_utf8(deepglow::format_fixed(it.def, deepglow::decimals_for_step(it.step)));
+    if (it.type == L"color2") return deepglow::from_utf8(deepglow::format_color(static_cast<unsigned>(it.def), ""));
+    if (it.type == L"file") return L"";
+    return std::to_wstring(static_cast<int>(it.def));
+}
+
+void reset_items_in_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const std::wstring& group, WriteResult& r) {
+    for (const auto& it : g_items)
+        if (it.group == group) write_item(edit, object, effect, it, default_text(it), r);
+}
+
+void report(const std::wstring& what, const WriteResult& r) {
+    if (r.failed.empty()) {
+        log_info(DG_LOG L"%ls (%d 項目)", what.c_str(), r.ok);
+        return;
+    }
+    std::wstring list;
+    for (const auto& f : r.failed) list += (list.empty() ? L"" : L", ") + f;
+    log_error(DG_LOG L"%ls: %d 項目は書けたが、%lu 項目は書けなかった: %ls", what.c_str(), r.ok,
+              static_cast<unsigned long>(r.failed.size()), list.c_str());
+}
+
+void reset_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR group) {
+    if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
+    WriteResult r;
+    reset_items_in_group(edit, object, effect, group, r);
+    report(std::wstring(L"「") + group + L"」を初期値に戻した", r);
+}
+
+void apply_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
+    if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
+    const auto& list = deepglow::presets();
+    int index = preset_kind.value;  // ボタンの呼び出し時には今の値に更新されている
+    if (edit->get_object_item_value) {
+        if (const char* v = edit->get_object_item_value(object, effect, L"プリセット::種類")) {
+            const std::wstring w = deepglow::from_utf8(v);
+            double num = 0.0;
+            if (deepglow::parse_number(v, num)) index = static_cast<int>(num);
+            for (std::size_t i = 0; i < list.size(); ++i)
+                if (w == list[i].name) index = static_cast<int>(i);
+        }
+    }
+    if (index < 0 || index >= static_cast<int>(list.size())) index = 0;
+    const auto& preset = list[static_cast<std::size_t>(index)];
+    WriteResult r;
+    // 見た目のグループと項目をいったん初期値に戻してから、プリセットの値を書く (前のプリセットの値を残さない)
+    for (const wchar_t* g : deepglow::preset_reset_groups()) reset_items_in_group(edit, object, effect, g, r);
+    for (const wchar_t* k : deepglow::preset_reset_items())
+        if (const ItemInfo* it = find_item(k)) write_item(edit, object, effect, *it, default_text(*it), r);
+    for (const auto& pv : preset.values)
+        if (const ItemInfo* it = find_item(pv.key)) write_item(edit, object, effect, *it, pv.value, r);
+    report(std::wstring(L"プリセット「") + preset.name + L"」を適用した", r);
+}
+
+void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
+    if (!edit || !object || !edit->get_object_item_value) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
+    log_info(DG_LOG L"設定 (effect=%ls) ここから", effect ? effect : L"");
+    for (const auto& it : g_items) {
+        const char* v = edit->get_object_item_value(object, effect, it.key.c_str());
+        const std::wstring line = it.key + L"=" + (v ? deepglow::from_utf8(v) : std::wstring(L"(取れない)"));
+        log_info(L"  %ls", line.c_str());
+    }
+    log_info(DG_LOG L"設定 ここまで");
+}
+#endif
+
+//---------------------------------------------------------------------
+//  フィルタ処理
+//---------------------------------------------------------------------
 // 状態が変わったときだけ、種別・大きさ・段数・余白をログに出す
-void log_diag_if_changed(FILTER_PROC_VIDEO* video, ID3D11Texture2D* src, bool is_filter,
-                         const deepglow::GlowPlan& plan) {
-    wchar_t buf[600];
-    std::swprintf(buf, 600,
-                  L"種別=%ls 元画像=%ls 余白=%d → %dx%d | グロー: 作業空間=%dx%d 読み取り×%d 段数=%lu 開始段=%d | "
-                  L"筋: 作業空間=%dx%d 読み取り×%d 段数=%lu | 半径=%.1f",
-                  is_filter ? L"フィルタオブジェクト" : L"オブジェクト", desc_text(src).c_str(), plan.margin,
-                  plan.canvas.width, plan.canvas.height, plan.main.warp.work.width, plan.main.warp.work.height,
-                  plan.main.warp.taps, static_cast<unsigned long>(plan.main.weights.size()), plan.main.start_level,
-                  plan.streak.warp.work.width, plan.streak.warp.work.height, plan.streak.warp.taps,
-                  static_cast<unsigned long>(plan.streak.weights.size()), radius.value);
+void log_diag_if_changed(FILTER_PROC_VIDEO* video, ID3D11Texture2D* src, bool is_filter, const deepglow::GlowPlan& plan) {
+    wchar_t buf[700];
+    std::swprintf(buf, 700,
+                  L"種別=%ls 元画像=%ls 余白=%d → %dx%d | グロー: 作業空間=%dx%d 読み取り×%d 段数=%lu 開始段=%d%ls | "
+                  L"筋: 作業空間=%dx%d 読み取り×%d 段数=%lu | 光条: 線=%lu | 半径=%.1f",
+                  is_filter ? L"フィルタオブジェクト" : L"オブジェクト", desc_text(src).c_str(), plan.margin, plan.canvas.width,
+                  plan.canvas.height, plan.main.warp.work.width, plan.main.warp.work.height, plan.main.warp.taps,
+                  static_cast<unsigned long>(plan.main.weights.size()), plan.main.start_level,
+                  plan.fuse_level0 ? L" (段 0 は合成で)" : L"", plan.streak.warp.work.width, plan.streak.warp.work.height,
+                  plan.streak.warp.taps, static_cast<unsigned long>(plan.streak.weights.size()),
+                  static_cast<unsigned long>(plan.rays.size()), radius.value);
     std::wstring text = buf;
     auto& last = g_last_diag[video->object->effect_id];
     if (last == text) return;
     last = text;
-    log_info(L"[DeepGlow2] %ls", text.c_str());
+    log_info(DG_LOG L"%ls", text.c_str());
 }
 
 deepglow::ObjectPose pose_of(FILTER_PROC_VIDEO* video, OBJECT_HANDLE handle) {
@@ -326,6 +669,18 @@ int resolve_layer(FILTER_PROC_VIDEO* video, int ref_mode, double value) {
     return ref_mode == 0 ? video->object->effect_layer + v : v - 1;
 }
 
+// 8bit の色 (FILTER_ITEM_COLOR) → 計算のリニア
+deepglow::Rgb color_of(const deepglow::ColorSpace& cs, const FILTER_ITEM_COLOR& item) {
+    const auto v = item.value;
+    return deepglow::cs_color8(cs, v.r, v.g, v.b);
+}
+
+void set_color(float out[3], const deepglow::Rgb& c, double k) {
+    out[0] = static_cast<float>(c.r * k);
+    out[1] = static_cast<float>(c.g * k);
+    out[2] = static_cast<float>(c.b * k);
+}
+
 bool func_proc_video(FILTER_PROC_VIDEO* video) {
     std::scoped_lock lock(g_mutex);
     const bool is_filter = video->object->is_filter_object();
@@ -338,6 +693,13 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     D3D11_TEXTURE2D_DESC sd{};
     src->GetDesc(&sd);
     const deepglow::Size src_size{static_cast<int>(sd.Width), static_cast<int>(sd.Height)};
+    const double time = video->object->time;
+    const int obj_index = std::max(video->object->index, 0);
+
+    // 色空間 (S11)
+    const auto cs = deepglow::make_color_space(static_cast<deepglow::InputSpace>(std::clamp(cs_input.value, 0, 5)),
+                                               static_cast<deepglow::WorkSpace>(std::clamp(cs_work.value, 0, 2)));
+    const auto to_linear = [&](double t) { return static_cast<float>(deepglow::cs_decode(cs, t)); };
 
     deepglow::GlowSettings settings;
     settings.radius = radius.value;
@@ -348,55 +710,64 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     settings.quality = static_cast<deepglow::Quality>(std::clamp(blur_quality.value, 0, 2));
     settings.downsample = std::clamp(downsample.value, 0, 3);
     settings.expand = expand.value;
+    settings.expand_amount = expand_amount.value / 100.0;
     settings.streak.enabled = streak_on.value;
     settings.streak.length = streak_length.value;
     settings.streak.thickness = streak_thickness.value;
     settings.streak.angle_deg = streak_angle.value;
+    settings.rays.enabled = rays_on.value;
+    settings.rays.count = rays_count.value;
+    settings.rays.length = rays_length.value;
+    settings.rays.thickness = rays_thickness.value;
+    settings.rays.falloff = rays_falloff.value;
+    settings.rays.angle_deg = rays_angle.value;
+    settings.rays.short_ratio = rays_short.value / 100.0;
+    settings.shine.enabled = shine_on.value;
+    settings.shine.length = shine_length.value / 100.0;
+    settings.shine.cx = shine_x.value;
+    settings.shine.cy = shine_y.value;
     settings.rgb_radius = {radius_r.value, radius_g.value, radius_b.value};
     if (ca_mode.value == kCaRadius) settings.ca_radius = ca_strength.value / 100.0;
     const int tint = std::clamp(tint_mode.value, 0, 4);
-    {
-        const auto c = tint_color.value;
-        settings.tint.color = deepglow::srgb8_to_linear(c.r, c.g, c.b);
-        settings.tint.strength = tint_strength.value;
-        if (tint == 1) settings.tint.mode = deepglow::TintMode::Multiply;
-        if (tint == 4) {
-            settings.tint.mode = deepglow::TintMode::Multicolor;
-#ifdef DEEPGLOW_PROBE_COLORLIST
-            const int num = std::clamp(tint_gradient.num, 0, 8);
-            for (int i = 0; i < num; ++i) {
-                const auto& v = tint_gradient.value[i];
-                settings.tint.gradient.push_back(
-                    {v.get_position() / 100.0, deepglow::srgb8_to_linear(v.color.r, v.color.g, v.color.b)});
-            }
-#else
-            const auto add = [&](double pos, const FILTER_ITEM_COLOR& item) {
-                const auto v = item.value;
-                settings.tint.gradient.push_back({pos, deepglow::srgb8_to_linear(v.r, v.g, v.b)});
-            };
-            add(0.0, tint_inner);
-            add(std::clamp(tint_middle_pos.value, 0.0, 1.0), tint_middle);
-            add(1.0, tint_outer);
-#endif
-        }
+    settings.tint.color = color_of(cs, tint_color);
+    settings.tint.strength = tint_strength.value;
+    if (tint == 1) settings.tint.mode = deepglow::TintMode::Multiply;
+    if (tint == 4) {
+        settings.tint.mode = deepglow::TintMode::Multicolor;
+        settings.tint.gradient.push_back({0.0, color_of(cs, tint_inner)});
+        settings.tint.gradient.push_back({std::clamp(tint_middle_pos.value, 0.0, 1.0), color_of(cs, tint_middle)});
+        settings.tint.gradient.push_back({1.0, color_of(cs, tint_outer)});
     }
     const auto plan = deepglow::make_glow_plan(settings, src_size, !is_filter);
     if (diag_log.value) log_diag_if_changed(video, src, is_filter, plan);
+    const deepglow::Size canvas = plan.canvas;
+    const float ccx = static_cast<float>(canvas.width) * 0.5f, ccy = static_cast<float>(canvas.height) * 0.5f;
+
+    // 出現 (S13)・ちらつき (S10)
+    const auto rv = deepglow::reveal(reveal_amount.value / 100.0, threshold.value);
+    const double fl_seed = flicker_seed.value + (flicker_per_object.value ? obj_index * 17.0 : 0.0);
+    const double flicker = deepglow::flicker_gain(static_cast<deepglow::FlickerType>(std::clamp(flicker_type.value, 0, 2)),
+                                                  flicker_strength.value / 100.0, flicker_speed.value, fl_seed, time);
+    const double light_gain = rv.gain * flicker;
+
     const bool glow_only = view.value == kGlowOnly;
     const bool view_input = view.value == kGlowInput;
     const float opacity = static_cast<float>(std::clamp(source_opacity.value / 100.0, 0.0, 1.0));
+    const bool shine_active = shine_on.value;
+    const bool source_flicker = flicker_source.value && flicker_type.value != 0;
     // 光が無く、元画像もそのまま出すなら何もしない
-    if (plan.main.empty() && plan.streak.empty() && view.value == kFinal && opacity >= 1.0f) return true;
+    if (plan.main.empty() && plan.streak.empty() && plan.rays.empty() && !shine_active && view.value == kFinal &&
+        opacity >= 1.0f && !source_flicker)
+        return true;
 
     Pipeline& gpu = pipeline();
     GlowPassParams gp;
     gp.plan = plan;
-    gp.threshold = static_cast<float>(threshold.value);
+    gp.cs = cs;
+    gp.threshold = static_cast<float>(rv.threshold);
     gp.threshold_soft = static_cast<float>(threshold_soft.value);
-    gp.streak_threshold = static_cast<float>(streak_threshold.value);
     gp.threshold_mode = std::clamp(threshold_mode.value, 0, 2);
     gp.saturation_bias = static_cast<float>(saturation_bias.value);
-    gp.gamma_off = gamma.value == 1;
     if ((ca_mode.value == kCaShiftRadial || ca_mode.value == kCaShiftParallel) && ca_shift.value > 0.0) {
         gp.ca.enabled = true;
         gp.ca.parallel = ca_mode.value == kCaShiftParallel;
@@ -410,8 +781,13 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             gp.ca.radial = static_cast<float>(ca_shift.value / std::max(half_diag, 1.0));
         }
     }
-    // 画像ベースグロー
-    if (ibg_source.value != 0) {
+    // 光の元: 輪郭 (S13) / 画像ベースグロー (S7)
+    if (ibg_source.value == -1) {
+        gp.edge = true;
+        gp.edge_width = static_cast<float>(edge_width.value);
+        gp.edge_pos = std::clamp(edge_pos.value, 0, 2);
+        gp.ibg_mode = std::clamp(ibg_mix.value, 1, 3);
+    } else if (ibg_source.value != 0) {
         std::wstring note;
         deepglow::Size isz;
         ID3D11Texture2D* tex = nullptr;
@@ -430,19 +806,19 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                 const deepglow::ObjectPose self = is_filter ? deepglow::ObjectPose{} : pose_of(video, nullptr);
                 if (h) pl = deepglow::relative_placement(self, pose_of(video, h));
             } else {
-                pl = deepglow::fit_placement(plan.canvas, isz, ibg_pos.value == 1 ? deepglow::ImageFit::Cover : deepglow::ImageFit::Center,
+                pl = deepglow::fit_placement(canvas, isz, ibg_pos.value == 1 ? deepglow::ImageFit::Cover : deepglow::ImageFit::Center,
                                              ibg_scale.value / 100.0);
             }
             gp.ibg = tex;
             gp.ibg_mode = std::clamp(ibg_mix.value, 1, 3);
-            gp.ibg_map = deepglow::make_mask_map(plan.canvas, isz, pl);
+            gp.ibg_map = deepglow::make_mask_map(canvas, isz, pl);
         } else if (!note.empty()) {
             log_error_once(L"画像ベースグロー: " + note);
         }
     }
     std::wstring mask_note;
     if (mask_mode.value != 0) {
-        gp.mask = fetch_mask(video, is_filter, plan.canvas, gp.mask_map, mask_note);
+        gp.mask = fetch_mask(video, is_filter, canvas, gp.mask_map, mask_note);
         gp.mask_luma = mask_mode.value == 2;
         gp.mask_invert = mask_invert.value;
         if (!gp.mask) log_error_once(L"入力マスク: " + mask_note);
@@ -450,10 +826,44 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             auto& last = g_last_diag[video->object->effect_id ^ 0x6d61736bLL];
             if (last != mask_note) {
                 last = mask_note;
-                log_info(L"[DeepGlow2] 入力マスク: %ls", mask_note.c_str());
+                log_info(DG_LOG L"入力マスク: %ls", mask_note.c_str());
             }
         }
     }
+    // 筋・光条の追加のしきい値と瞬き (S11)。しきい値は入力の値で指定 → 計算のリニアで比べる
+    gp.streak_threshold = to_linear(streak_threshold.value);
+    gp.rays_threshold = to_linear(rays_threshold.value);
+    gp.streak_twinkle = {static_cast<float>(streak_twinkle.value / 100.0), static_cast<float>(streak_twinkle_speed.value)};
+    gp.rays_twinkle = {static_cast<float>(rays_twinkle.value / 100.0), static_cast<float>(rays_twinkle_speed.value)};
+    gp.twinkle.cell = static_cast<float>(twinkle_cell.value);
+    gp.twinkle.seed = static_cast<float>(twinkle_seed.value + obj_index * 13.0);  // 個別オブジェクトは 1 つずつ変える
+    gp.twinkle.time = static_cast<float>(time);
+    // 光芒 (S13): 中心はキャンバスの中心 (= オブジェクト / 画面の中心) + X / Y
+    if (shine_active) {
+        gp.shine = true;
+        gp.shine_cx = ccx + static_cast<float>(shine_x.value);
+        gp.shine_cy = ccy + static_cast<float>(shine_y.value);
+        gp.shine_threshold = to_linear(shine_threshold.value);
+        gp.shine_passes = deepglow::shine_passes(shine_length.value / 100.0, shine_decay.value);
+        gp.shine_div = blur_quality.value == 0 ? 4 : 2;
+    }
+    // 位置マスク (S10)
+    GpuPositionMask pm;
+    pm.shape = std::clamp(pmask_shape.value, 0, 3);
+    if (pm.shape != 0) {
+        const double th = pmask_angle.value * 3.14159265358979323846 / 180.0;
+        pm.invert = pmask_invert.value;
+        pm.on_source = pmask_target.value == 1;
+        pm.a[0] = ccx + static_cast<float>(pmask_x.value);
+        pm.a[1] = ccy + static_cast<float>(pmask_y.value);
+        pm.a[2] = static_cast<float>(std::cos(th));
+        pm.a[3] = static_cast<float>(std::sin(th));
+        pm.b[0] = static_cast<float>(pmask_w.value * 0.5);
+        pm.b[1] = static_cast<float>(pmask_h.value * 0.5);
+        pm.b[2] = static_cast<float>(pmask_blur.value);
+        pm.b[3] = static_cast<float>(pmask_strength.value / 100.0);
+    }
+    gp.pmask = pm;
     gp.measure = measure_gpu.value;
     std::wstring error;
     if (!gpu.prepare(src, gp, error)) {
@@ -462,11 +872,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     }
     ID3D11Texture2D* dst = src;
     if (plan.margin > 0) {
-        video->set_image_data(nullptr, plan.canvas.width, plan.canvas.height);
+        video->set_image_data(nullptr, canvas.width, canvas.height);
         dst = video->get_image_texture2d();
     }
     CompositeParams cp;
-    cp.gain = static_cast<float>(std::exp2(exposure.value));
+    const double exposure_k = std::exp2(exposure.value);
+    cp.gain = static_cast<float>(exposure_k * light_gain);
     cp.glow_only = glow_only;
     cp.view_input = view_input;
     cp.blend = std::clamp(blend_mode.value, 0, 2);
@@ -474,12 +885,16 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     cp.unmult = unmult.value;
     cp.tonemap = std::clamp(tonemap.value, 0, 3);
     cp.dither = dither.value;
+    cp.range = std::clamp(light_range.value, 0, 2);
+    cp.flicker_source = source_flicker;
+    cp.source_flicker = static_cast<float>(flicker);
+    cp.pmask = pm;
     // レンズダート
     if (dirt_mode.value == 1) {
         cp.dirt_mode = 1;
         cp.dirt_seed = static_cast<float>(dirt_seed.value);
         // いちばん大きい粒の間隔: キャンバスの短い辺の 1/4 × 拡大率
-        cp.dirt_size = static_cast<float>(std::min(plan.canvas.width, plan.canvas.height) * 0.25 * dirt_scale.value / 100.0);
+        cp.dirt_size = static_cast<float>(std::min(canvas.width, canvas.height) * 0.25 * dirt_scale.value / 100.0);
     } else if (dirt_mode.value == 2) {
         const std::wstring path = dirt_file.value ? dirt_file.value : L"";
         std::wstring note;
@@ -488,33 +903,30 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         if (tex) {
             cp.dirt_mode = 2;
             cp.dirt = tex;
-            cp.dirt_map = deepglow::make_mask_map(
-                plan.canvas, dsz, deepglow::fit_placement(plan.canvas, dsz, deepglow::ImageFit::Cover, dirt_scale.value / 100.0));
+            cp.dirt_map = deepglow::make_mask_map(canvas, dsz,
+                                                  deepglow::fit_placement(canvas, dsz, deepglow::ImageFit::Cover, dirt_scale.value / 100.0));
         } else if (!note.empty()) {
             log_error_once(L"レンズダート: " + note);
         }
     }
     cp.dirt_strength = static_cast<float>(dirt_strength.value);
+    cp.dirt_twinkle = {static_cast<float>(dirt_twinkle.value / 100.0), static_cast<float>(dirt_twinkle_speed.value)};
     cp.blocky = plan.main.start_level > 0 && upscale.value == 1;
-    cp.gamma_off = gp.gamma_off;
     if (tint == 2 || tint == 3) {
         // オーバーレイ・カラー化は合成のときに光全体へ
         cp.tint_mode = tint == 2 ? 1 : 2;
-        cp.tint[0] = static_cast<float>(settings.tint.color.r);
-        cp.tint[1] = static_cast<float>(settings.tint.color.g);
-        cp.tint[2] = static_cast<float>(settings.tint.color.b);
+        set_color(cp.tint, settings.tint.color, 1.0);
         cp.tint[3] = static_cast<float>(std::clamp(tint_strength.value, 0.0, 1.0));
     }
-    {
-        // 筋の色 (sRGB の色をリニアに) × 強さ × 露出
-        const auto c = streak_color.value;
-        const double k = std::exp2(streak_strength.value + exposure.value);
-        const unsigned char rgb[3] = {c.r, c.g, c.b};
-        for (int i = 0; i < 3; ++i) {
-            const double v = rgb[i] / 255.0;
-            const double lin = v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
-            cp.streak_color[i] = static_cast<float>(lin * k);
-        }
+    // 筋・光条・光芒の色 × 強さ × 露出 × 出現・ちらつき
+    set_color(cp.streak_color, color_of(cs, streak_color), std::exp2(streak_strength.value) * exposure_k * light_gain);
+    set_color(cp.rays_color, color_of(cs, rays_color), std::exp2(rays_strength.value) * exposure_k * light_gain);
+    if (shine_active) {
+        set_color(cp.shine_color, color_of(cs, shine_color), std::exp2(shine_strength.value) * exposure_k * light_gain);
+        cp.shine_mura = static_cast<float>(shine_mura.value / 100.0);
+        cp.shine_mura_count = static_cast<float>(shine_mura_count.value);
+        cp.shine_mura_time = static_cast<float>(time * shine_mura_speed.value);
+        cp.shine_seed = static_cast<float>(shine_seed.value);
     }
     if (!gpu.present(dst, cp, error)) {
         log_error_once(error);
@@ -522,10 +934,9 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     }
     std::wstring timing;
     if (measure_gpu.value && gpu.timer().report(60, timing)) {
-        log_info(L"[DeepGlow2] GPU時間 %ls | %dx%d 段数=%lu 状態退避=%ls 作業用テクスチャ=%lu 枚 %.1f MB", timing.c_str(),
-                 plan.canvas.width, plan.canvas.height, static_cast<unsigned long>(plan.main.weights.size()),
-                 gpu.guard_mode() == GuardMode::Swap ? L"Swap" : L"Manual",
-                 static_cast<unsigned long>(gpu.pool().count()),
+        log_info(DG_LOG L"GPU時間 %ls | %dx%d 段数=%lu 状態退避=%ls 作業用テクスチャ=%lu 枚 %.1f MB", timing.c_str(), canvas.width,
+                 canvas.height, static_cast<unsigned long>(plan.main.weights.size()),
+                 gpu.guard_mode() == GuardMode::Swap ? L"Swap" : L"Manual", static_cast<unsigned long>(gpu.pool().count()),
                  static_cast<double>(gpu.pool().bytes()) / (1024.0 * 1024.0));
     }
     return true;
@@ -539,7 +950,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { set_logger(logger); }
 
 EXTERN_C __declspec(dllexport) bool InitializePlugin(DWORD version) {
-    log_info(L"[DeepGlow2] version 0.6.0 (S7) を読み込みました (本体 version=%lu)", static_cast<unsigned long>(version));
+    log_info(DG_LOG L"version " DG_VERSION L" を読み込みました (本体 version=%lu)", static_cast<unsigned long>(version));
     return true;
 }
 

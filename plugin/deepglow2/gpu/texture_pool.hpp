@@ -28,6 +28,10 @@ public:
     void begin_frame();
     // 空いているものを返す。無ければ作る (失敗したら null と error)
     PoolTexture* acquire(int width, int height, DXGI_FORMAT format, std::wstring& error);
+    // 使い終わったものを、同じフレームの中で次に借りる人へ回す (S11。GPU は出した順に処理するので安全)
+    static void release(PoolTexture* t) {
+        if (t) t->in_use = false;
+    }
     // max_age フレーム使われていないものを手放す
     void trim(std::uint64_t max_age);
     std::size_t bytes() const;

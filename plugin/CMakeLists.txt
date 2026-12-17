@@ -42,7 +42,7 @@ endforeach()
 string(APPEND _content "}  // namespace deepglow::win::shaders\n")
 file(CONFIGURE OUTPUT ${_shader_header} CONTENT "${_content}" @ONLY)
 
-add_library(deepglow2 SHARED
+set(_plugin_sources
   deepglow2/plugin_main.cpp
   deepglow2/log.cpp
   deepglow2/gpu/d3d_common.cpp
@@ -51,15 +51,22 @@ add_library(deepglow2 SHARED
   deepglow2/gpu/gpu_timer.cpp
   deepglow2/gpu/pipeline.cpp
 )
-set_target_properties(deepglow2 PROPERTIES PREFIX "" OUTPUT_NAME "DeepGlow2" SUFFIX ".auf2")
-target_include_directories(deepglow2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/deepglow2)
-# d3dcompiler_47.dll は Windows 10 以降に標準で入っている
-target_link_libraries(deepglow2 PRIVATE aviutl2_sdk deepglow::core d3d11 d3dcompiler)
-deepglow_configure_target(deepglow2)
-if(MINGW)
-  # MinGW ランタイム DLL に依存しないよう静的リンク
-  target_link_options(deepglow2 PRIVATE -static -static-libgcc -static-libstdc++ -s)
-endif()
+# 通常版 (LuminaGlow.auf2) と、ボタン・プリセットを外した版 (LuminaGlow_NoButtons.auf2。S9)
+function(deepglow_plugin target output)
+  add_library(${target} SHARED ${_plugin_sources})
+  set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME "${output}" SUFFIX ".auf2")
+  target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/deepglow2)
+  # d3dcompiler_47.dll は Windows 10 以降に標準で入っている
+  target_link_libraries(${target} PRIVATE aviutl2_sdk deepglow::core d3d11 d3dcompiler)
+  deepglow_configure_target(${target})
+  if(MINGW)
+    # MinGW ランタイム DLL に依存しないよう静的リンク
+    target_link_options(${target} PRIVATE -static -static-libgcc -static-libstdc++ -s)
+  endif()
+endfunction()
+deepglow_plugin(deepglow2 LuminaGlow)
+deepglow_plugin(deepglow2_nobuttons LuminaGlow_NoButtons)
+target_compile_definitions(deepglow2_nobuttons PRIVATE DEEPGLOW_NO_BUTTONS)
 
 # 本体の代わりにプラグインを読み込み、設定一覧 (items) をたどって検査する確認用プログラム (CI の Windows ジョブで実行)
 add_executable(deepglow_host_check ${PROJECT_SOURCE_DIR}/tools/host_check/host_check.cpp)

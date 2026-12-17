@@ -2,14 +2,17 @@
 // 本体の D3D11 デバイスを借りて、グローのコンピュートシェーダのパスを順に実行する部分。
 //
 // 1 フレームの流れ (本体の set_image_data をはさむので 2 回に分ける):
-//   prepare(src) : 本体の画像を読み、base (余白付きの元画像) とグロー (ピラミッドを足し上げたもの) を作る。
+//   prepare(src) : 本体の画像を読み、base (余白付きの元画像) と光の層 (グロー・筋・光条・光芒) を作る。
 //                  set_image_data で本体の画像が作り直される前に呼ぶ
-//   present(dst) : base + グローを書き込み先 (広げた後の本体の画像、またはフレームバッファ) に書く
+//   present(dst) : base + 光を書き込み先 (広げた後の本体の画像、またはフレームバッファ) に書く
 // どちらも本体の状態を StateGuard で退避・復元する。作業用テクスチャは TexturePool で使い回す
+#include <array>
 #include <string>
 #include <vector>
 
 #include "d3d_common.hpp"
+#include "deepglow/color_space.hpp"
+#include "deepglow/effects.hpp"
 #include "deepglow/glow_plan.hpp"
 #include "deepglow/mask.hpp"
 #include "gpu_timer.hpp"
@@ -27,14 +30,33 @@ struct ChromaticShift {
     float dx = 0.0f, dy = 0.0f;
 };
 
+// 瞬き (S11): 強さ 0〜1 と速さ (回/秒)。細かさ・シード・時刻は共通 (TwinkleCommon)
+struct Twinkle {
+    float strength = 0.0f;
+    float speed = 3.0f;
+};
+struct TwinkleCommon {
+    float cell = 64.0f;  // px
+    float seed = 0.0f;
+    float time = 0.0f;   // 秒
+};
+
+// 位置マスク (S10): シェーダに渡す形。on_source = 光の元に掛ける (無ければ出た光)
+struct GpuPositionMask {
+    int shape = 0;
+    bool invert = false;
+    bool on_source = false;
+    float a[4] = {0, 0, 1, 0};  // (中心 x, y [キャンバスの px], cos, sin)
+    float b[4] = {200, 200, 100, 1};  // (幅/2, 高さ/2, ぼかし, 強さ)
+};
+
 struct GlowPassParams {
     GlowPlan plan;                // core の make_glow_plan の結果 (余白・作業空間・段・重み・品質)
-    float threshold = 0.0f;       // しきい値 (sRGB の色の最大成分)
+    ColorSpace cs;                // 色空間 (S11)
+    float threshold = 0.0f;       // しきい値 (入力の値の色。出現を反映したもの)
     float threshold_soft = 0.0f;  // しきい値の幅 (0〜1)
-    float streak_threshold = 0.0f;  // 筋だけの追加のしきい値 (sRGB の明るさ。0 なら無し)
     int threshold_mode = 0;       // しきい値の種類: 0 = 最大成分, 1 = 輝度, 2 = RGB ごと
     float saturation_bias = 0.0f; // 彩度の偏り (-1〜1)
-    bool gamma_off = false;       // ガンマ補正オフ (sRGB の値のまま計算)
     ID3D11Texture2D* mask = nullptr;  // 入力マスク (本体の画像リソース。null なら無し)
     MaskMap mask_map;             // マスクの置き方
     bool mask_luma = false;       // マスクは輝度 (false ならアルファ)
@@ -44,17 +66,33 @@ struct GlowPassParams {
     int ibg_mode = 0;
     ID3D11Texture2D* ibg = nullptr;  // 本体の画像リソース (画像ファイル / 別のレイヤー)
     MaskMap ibg_map;              // 置き方
+    // 輪郭 (S13): 光の元 = このオブジェクトの輪郭。混ぜ方は ibg_mode (1〜3) を使う
+    bool edge = false;
+    float edge_width = 3.0f;
+    int edge_pos = 1;             // 0 = 内側, 1 = 中央, 2 = 外側
+    // 筋・光条だけの追加のしきい値 (計算のリニア。0 なら無し) と瞬き
+    float streak_threshold = 0.0f;
+    float rays_threshold = 0.0f;
+    Twinkle streak_twinkle, rays_twinkle;
+    TwinkleCommon twinkle;
+    // 光芒 (S13)
+    bool shine = false;
+    float shine_cx = 0.0f, shine_cy = 0.0f;  // 中心 (キャンバスの px)
+    float shine_threshold = 0.0f;            // 計算のリニア
+    std::array<ShinePass, kShinePasses> shine_passes{};
+    int shine_div = 2;            // キャンバスの 1/2 (品質「低」は 1/4) で計算する
+    GpuPositionMask pmask;        // 位置マスク (on_source のときだけここで使う)
     bool measure = false;         // GPU 時間を測るか
 };
 
 struct CompositeParams {
-    float gain = 1.0f;       // 光の強さ (露出)
+    float gain = 1.0f;       // 光の強さ (露出・出現・ちらつき)
     bool glow_only = false;  // グローのみ
     bool blocky = false;     // ダウンサンプリングした光を補間なしで拡大する
-    float streak_color[3] = {0, 0, 0};  // 筋の色 (リニア) × 強さ
-    bool gamma_off = false;  // ガンマ補正オフ (prepare と同じにすること)
+    float streak_color[3] = {0, 0, 0};  // 筋の色 (計算のリニア) × 強さ
+    float rays_color[3] = {0, 0, 0};    // 光条の色 (計算のリニア) × 強さ (S10)
     int tint_mode = 0;       // 0 = なし, 1 = オーバーレイ, 2 = カラー化 (乗算・マルチカラーは段の重みに入っている)
-    float tint[4] = {1, 1, 1, 0};  // 色 (リニア) と強さ
+    float tint[4] = {1, 1, 1, 0};  // 色 (計算のリニア) と強さ
     // 出力 (S6)
     int blend = 0;                 // 合成モード: 0 = 加算, 1 = スクリーン, 2 = 比較(明)
     bool view_input = false;       // 表示 = グローの入力 (しきい値・マスクをかけた光の元)
@@ -62,6 +100,10 @@ struct CompositeParams {
     bool unmult = true;            // アンマルチ (光の明るさから不透明度を作る)
     int tonemap = 0;               // 0 = なし, 1 = ソフト, 2 = フィルミック, 3 = シネマ
     bool dither = true;            // 光で増えた所に ±1/255 のディザ
+    int range = 0;                 // 光の出る範囲 (S10): 0 = 両方, 1 = 外側だけ, 2 = 内側だけ
+    bool flicker_source = false;   // 元画像もちらつかせる (S10)
+    float source_flicker = 1.0f;
+    GpuPositionMask pmask;         // 位置マスク (on_source でないときだけここで使う)
     // レンズダート (S7): 0 = なし, 1 = 自動生成, 2 = 画像
     int dirt_mode = 0;
     ID3D11Texture2D* dirt = nullptr;  // 画像 (本体の画像リソース)
@@ -69,6 +111,13 @@ struct CompositeParams {
     float dirt_strength = 1.0f;
     float dirt_seed = 0.0f;
     float dirt_size = 200.0f;      // 自動生成のいちばん大きい粒の間隔 (px)
+    Twinkle dirt_twinkle;          // (S11)
+    // 光芒 (S13)
+    float shine_color[3] = {0, 0, 0};  // 計算のリニア × 強さ
+    float shine_mura = 0.0f;       // 0〜1
+    float shine_mura_count = 120.0f;
+    float shine_mura_time = 0.0f;  // 時刻 × 速さ
+    float shine_seed = 0.0f;
 };
 
 class Pipeline {
@@ -89,16 +138,15 @@ public:
 private:
     bool ensure_device(ID3D11Device* device, std::wstring& error);
     struct Pass;
+    struct LayerRun;
     void dispatch(ID3D11DeviceContext* ctx, const Pass& pass);
-    // 光の層 1 つを作る (キャンバスの段 0 → 作業空間 → 縮小 → ぼかし → 足し上げ)。戻り値はその層のグロー
-    PoolTexture* run_layer(ID3D11DeviceContext* ctx, const GlowLayer& layer, PoolTexture* canvas0, Size canvas,
-                           const QualityParams& q, float extra_threshold, float threshold_soft, bool gamma_off,
-                           const ChromaticShift& ca, PoolTexture** wide, std::wstring& error);
+    // 光の層 1 つを作る (キャンバスの段 0 → 作業空間 → 縮小 → 足し上げ)。戻り値はその層の光 (top 段)
+    PoolTexture* run_layer(ID3D11DeviceContext* ctx, const GlowLayer& layer, const LayerRun& run, std::wstring& error);
     bool make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what, std::wstring& error);
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3DDeviceContextState> own_state_;
-    ComPtr<ID3D11ComputeShader> cs_prefilter_, cs_down_, cs_warp_, cs_blur_, cs_upcombine_, cs_composite_;
+    ComPtr<ID3D11ComputeShader> cs_prefilter_, cs_down_, cs_warp_, cs_upcombine_, cs_shine_, cs_composite_;
     ComPtr<ID3D11Buffer> cb_;
     ComPtr<ID3D11SamplerState> lin_border_, point_border_;
     ComPtr<ID3D11Texture2D> staging_;  // read_pixel 用 (1x1)
@@ -107,12 +155,19 @@ private:
     GuardMode guard_mode_ = GuardMode::Swap;
 
     // prepare で作ったもの (present まで有効)
-    PoolTexture* base_ = nullptr;  // 余白付きの元画像 (sRGB の乗算済みα)
-    PoolTexture* glow_ = nullptr;    // 丸いグロー (リニア、作業空間の start_level の段)
-    PoolTexture* streak_ = nullptr;  // 筋 (リニア)
-    PoolTexture* input_ = nullptr;   // グローの入力 (キャンバスの段 0、リニア)。表示 = グローの入力で使う
+    GlowPlan plan_;
+    ColorSpace cs_;
+    TwinkleCommon twinkle_;
+    float shine_cx_ = 0.0f, shine_cy_ = 0.0f;
+    PoolTexture* base_ = nullptr;    // 余白付きの元画像 (入力の値の乗算済みα)
+    PoolTexture* canvas0_ = nullptr; // キャンバスの段 0 (光の元。計算のリニア)
+    PoolTexture* glow_ = nullptr;    // 丸いグロー (top 段。段 0 を合成で作るときは段 1 の足し上げ)
+    int glow_level_ = 0;             // glow_ の段
+    PoolTexture* streak_ = nullptr;  // 筋
     PoolTexture* wide_ = nullptr;    // 広い光 (外側の段だけを足し上げたもの)。レンズダートで使う
-    Warp warp_, streak_warp_;        // 合成で読むときの変換
+    int wide_level_ = 0;
+    std::vector<PoolTexture*> rays_; // 光条の線 (S10)
+    PoolTexture* shine_ = nullptr;   // 光芒 (S13)
     bool prepared_ = false;
 };
 

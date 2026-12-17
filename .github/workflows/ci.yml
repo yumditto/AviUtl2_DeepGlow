@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rebuild-v1.4]
   pull_request:
   workflow_dispatch:
 
@@ -66,7 +66,9 @@ jobs:
       - name: プラグインを読み込んで設定一覧を検査する (本体が起動時に読む部分)
         shell: pwsh
         run: |
-          & build/plugin/Release/deepglow_host_check.exe build/plugin/Release/DeepGlow2.auf2
+          & build/plugin/Release/deepglow_host_check.exe build/plugin/Release/LuminaGlow.auf2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & build/plugin/Release/deepglow_host_check.exe build/plugin/Release/LuminaGlow_NoButtons.auf2
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: シェーダを fxc でコンパイルできるか確かめる
         shell: pwsh
@@ -76,7 +78,7 @@ jobs:
           Write-Host "fxc: $($fxc.FullName)"
           # シェーダを足したらここにも足す (プラグインは実行時に同じものを D3DCompile する)
           $entries = @{
-            "glow" = @(@("cs_prefilter", "cs_5_0"), @("cs_down", "cs_5_0"), @("cs_warp", "cs_5_0"), @("cs_blur", "cs_5_0"), @("cs_upcombine", "cs_5_0"), @("cs_composite", "cs_5_0"))
+            "glow" = @(@("cs_prefilter", "cs_5_0"), @("cs_down", "cs_5_0"), @("cs_warp", "cs_5_0"), @("cs_upcombine", "cs_5_0"), @("cs_shine", "cs_5_0"), @("cs_composite", "cs_5_0"))
           }
           foreach ($s in $entries.Keys) {
             foreach ($e in $entries[$s]) {
@@ -84,10 +86,12 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit 1 }
             }
           }
-      - name: DeepGlow2 プラグインを成果物として保存
+      - name: Lumina Glow プラグインを成果物として保存
         uses: actions/upload-artifact@v4
         with:
-          name: DeepGlow2-auf2
-          path: build/plugin/Release/DeepGlow2.auf2
+          name: LuminaGlow-auf2
+          path: |
+            build/plugin/Release/LuminaGlow.auf2
+            build/plugin/Release/LuminaGlow_NoButtons.auf2
           if-no-files-found: error
           retention-days: 30
