@@ -214,6 +214,7 @@ class Emu:
             return 1
         def d3dcompile():
             entry = e.cstr(e.arg(5)).decode()
+            e.hlsl = bytes(e.mu.mem_read(e.arg(0), e.arg(1)))  # replay.py で同じシェーダの文を使う
             ppcode = e.arg(9)
             blob = e.new_obj('blob', {'entry': entry, 'buf': e.new_cstr('CS:' + entry), 'size': len(entry) + 4})
             e.w64(ppcode, blob)
@@ -342,10 +343,15 @@ class Emu:
                     ev = {'op': 'copy'}
                 ev['dst'] = e.tex_label(dst); ev['src'] = e.tex_label(src)
                 e.events.append(ev)
+                if getattr(e, 'tracing', False): e.trace.append(dict(ev, dst=dst, src=src))
                 e.writer[dst] = 'copy%d' % len(e.events)
                 return 0
             if idx in (51, 52):
-                e.events.append({'op': 'clear', 'uav': e.tex_label(e.objs[e.arg(1)]['res'])}); return 0
+                e.events.append({'op': 'clear', 'uav': e.tex_label(e.objs[e.arg(1)]['res'])})
+                if getattr(e, 'tracing', False):
+                    e.trace.append({'op': 'clear', 'dst': e.objs[e.arg(1)]['res'],
+                                    'value': list(struct.unpack('<4f' if idx == 52 else '<4I', e.mu.mem_read(e.arg(2), 16)))})
+                return 0
             if idx == 71:
                 s, n, p = e.arg(1), e.arg(2), e.arg(3)
                 if n and p: st['cb'] = e.r64(p)
@@ -382,6 +388,10 @@ class Emu:
                 self.writer[t] = idx
         cb = self.objs[st['cb']].get('data', b'') if st.get('cb') else b''
         self.events.append({'op': 'dispatch', 'i': idx})
+        if getattr(self, 'tracing', False):  # replay.py 用: どのテクスチャを読み書きしたか (比べるときには使わない)
+            self.trace.append({'op': 'dispatch', 'cs': self.objs[st['cs']]['name'], 'groups': [x, y, z], 'cb': cb,
+                               'srv': {i: tex_of(v) for i, v in st['srv'].items() if v},
+                               'uav': {i: tex_of(v) for i, v in st['uav'].items() if v}})
         self.passes.append({'cs': self.objs[st['cs']]['name'] if st.get('cs') else None, 'groups': [x, y, z],
                             'srv': srvs, 'uav': uavs, 'cb': cb.hex()})
 
@@ -445,10 +455,11 @@ class Emu:
         for n, v in self.defaults.items():
             if v is not None: self.set_item(n, v)
         for n, v in settings.items(): self.set_item(n, v)
-        self.passes = []; self.writer = {}; self.events = []; self.host_calls = []
+        self.passes = []; self.writer = {}; self.events = []; self.host_calls = []; self.trace = []
         self.state = {'srv': {}, 'uav': {}, 'cs': 0, 'cb': 0}
         src = self.new_obj('tex', {'desc': [w, h, 1, 1, 10, 1, 0, 0, 0xa8, 0, 0], 'w': w, 'h': h, 'role': 'src'})
         self.cur_img = src
+        self.src_img = src
         self.dst_made = None
         def get_tex(): return self.cur_img
         def set_image_data():

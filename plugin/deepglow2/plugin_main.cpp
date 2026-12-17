@@ -5,9 +5,10 @@
 //  オブジェクトのときは、光が切れないよう半径に合わせて画像を広げる (余白)。
 //  処理は GPU (gpu/pipeline) で、計画 (段数・重み・余白) は core の make_glow_plan で決める。
 //
-//  1.4.1 は、1.4.0 までのソースが失われたため S7 のソースから作り直した版。設定項目 (名前・範囲・初期値・
-//  非表示条件)・プリセット・シェーダは 1.4.0 の配布物から取り出したものと同じにしてある。C++ 側の計算
-//  (段の大きさ・光条・光芒・出現・ちらつきなど) は作り直しなので、1.4.0 と見た目が少しずれることがある。
+//  1.4.1・1.4.2 は、1.4.0 までのソースが失われたため S7 のソースから作り直した版。設定項目 (名前・範囲・初期値・
+//  非表示条件)・プリセット・シェーダは 1.4.0 の配布物から取り出したものと同じ。C++ 側の計算は、1.4.0 を
+//  疑似 GPU で動かして比べ (tools/emu_compare)、GPU に渡す数値が 1.4.0 とビット単位で同じになるようにしてある
+//  (float の丸め方まで。式の順番を変えるときは emu_compare で確かめること)。
 //----------------------------------------------------------------------------------
 #include <d3d11.h>
 
@@ -34,7 +35,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.4.1"
+#define DG_VERSION L"1.4.2"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -944,11 +945,11 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         set_color(cp.tint, settings.tint.color, 1.0);
         cp.tint[3] = static_cast<float>(std::clamp(tint_strength.value, 0.0, 1.0));
     }
-    // 筋・光条・光芒の色 × 強さ × 露出 × 出現・ちらつき
-    set_color(cp.streak_color, color_of(cs, streak_color), std::exp2(streak_strength.value) * exposure_k * light_gain);
-    set_color(cp.rays_color, color_of(cs, rays_color), std::exp2(rays_strength.value) * exposure_k * light_gain);
+    // 筋・光条・光芒の色 × 強さ × 露出 × 出現・ちらつき (強さと露出は足してから 2 の累乗。1.4.0 と同じ丸めになる)
+    set_color(cp.streak_color, color_of(cs, streak_color), std::exp2(streak_strength.value + exposure.value) * light_gain);
+    set_color(cp.rays_color, color_of(cs, rays_color), std::exp2(rays_strength.value + exposure.value) * light_gain);
     if (shine_active) {
-        set_color(cp.shine_color, color_of(cs, shine_color), std::exp2(shine_strength.value + 1.0) * exposure_k * light_gain);
+        set_color(cp.shine_color, color_of(cs, shine_color), 2.0 * std::exp2(shine_strength.value + exposure.value) * light_gain);
         cp.shine_mura = static_cast<float>(shine_mura.value / 100.0);
         cp.shine_mura_count = static_cast<float>(shine_mura_count.value);
         cp.shine_mura_time = static_cast<float>(time * shine_mura_speed.value);

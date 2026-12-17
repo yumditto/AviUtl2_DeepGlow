@@ -1,7 +1,7 @@
 # emu_compare: 2 つの .auf2 を疑似 GPU で動かして比べる
 
 GPU の無い環境で、作り直した `LuminaGlow.auf2` が基準の版 (1.4.0 の配布物) と同じ動きをするかを確かめる道具です。
-1.4.1 は、これで 1.4.0 と一致するまで直しました。
+1.4.1・1.4.2 は、これで 1.4.0 と一致するまで直しました (1.4.2 は定数の float の丸めまで同じ、画素も同じ)。
 
 ## しくみ
 
@@ -28,6 +28,25 @@ python3 -I tools/emu_compare/buttons.py              # プリセット・初期�
 ```
 
 最後の行が `0/… cases differ` なら全部一致です。違うときは、どのパスのどの値が違うかを出します。
+
+## 画素で比べる (replay.py / pixels.py)
+
+パスの組み方を変える軽量化では GPU への指示そのものが変わるので、上の比べ方は使えません。
+そのときは、記録したパスを CPU 上の Vulkan (Mesa の lavapipe) で本当に動かし、出力の画素を比べます。
+
+```sh
+sudo apt install mesa-vulkan-drivers glslang-tools
+pip install vulkan numpy
+python3 -I tools/emu_compare/pixels.py random 1 300   # ランダムな組み合わせ
+python3 -I tools/emu_compare/pixels.py host 1 150     # 別のレイヤー・画像ファイル
+python3 -I tools/emu_compare/pixels.py items          # 設定を 1 つずつ
+PIXELS_PNG=/tmp/px python3 -I tools/emu_compare/pixels.py random 1 50  # 違った場面を PNG で残す
+```
+
+- シェーダは、それぞれの .auf2 が D3DCompile に渡した文を glslang で SPIR-V にして使う (版ごとのシェーダで動く)
+- 本体の画像は試験用の絵 (円・細い線・明るい点)。範囲外の読み出しは 0 (D3D11 と同じ)
+- CPU では大きすぎる場面 (作業用テクスチャの合計が約 6,000 万画素を超えるもの) は飛ばす
+- 実機の GPU とは補間の丸めなどが違うので、2 つの版が「同じ絵になるか」を比べる道具。実機の画素そのものではない
 
 ## 限界
 

@@ -2,7 +2,6 @@ import os, sys, struct, json, math, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from emu_d3d import Emu
 
-import os
 # 比べる 2 つの .auf2 (環境変数で指定)。ORIG = 基準 (1.4.0 の配布物)、NEW = 作り直した版
 ORIG = os.environ.get('LUMINA_ORIG', 'LuminaGlow_v1.4.0.auf2')
 NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminaGlow.auf2')
@@ -23,7 +22,11 @@ def decode(cbhex):
         out[n] = struct.unpack('<4f', b[32 + 16 * i: 48 + 16 * i])
     return out
 
-def close(a, b, rel=1e-5, ab=1e-6):
+# 1.4.2 からは定数もビット単位で同じなので、既定は完全一致。丸めの差を許すときは EMU_TOL=1
+_TOL = (1e-5, 1e-6) if os.environ.get('EMU_TOL') else (0.0, 0.0)
+
+
+def close(a, b, rel=_TOL[0], ab=_TOL[1]):
     if isinstance(a, int) or isinstance(b, int): return a == b
     if math.isnan(a) and math.isnan(b): return True
     return abs(a - b) <= ab + rel * max(abs(a), abs(b))

@@ -315,8 +315,12 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         if (run.ca.enabled && pos > 0.0f) {
             // この段のずれ = 全体のずれ × 段の位置 (芯 0 → 外側 1)
             p.c.flags |= 4 | (run.ca.parallel ? 8 : 0);
-            p.c.l1_c[2] = static_cast<float>(pyr.cx[ui] / a->width);  // この段でのキャンバス中心の uv
-            p.c.l1_c[3] = static_cast<float>(pyr.cy[ui] / a->height);
+            {
+                float m[4];
+                level_uv_map(pyr, i, m);
+                p.c.l1_c[2] = static_cast<float>(pyr.cx[0]) * m[0] + m[2];  // この段でのキャンバス中心の uv
+                p.c.l1_c[3] = static_cast<float>(pyr.cy[0]) * m[1] + m[3];
+            }
             if (run.ca.parallel) {
                 // キャンバスの px → 作業空間の px (A) → この段の px (1/2^i) → uv
                 const float* m = layer.warp.a;

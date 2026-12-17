@@ -106,7 +106,8 @@ Reveal reveal(double amount, double threshold, double softness) {
 
 std::array<ShinePass, kShinePasses> shine_passes(double length, double decay) {
     std::array<ShinePass, kShinePasses> out{};
-    const double len = std::clamp(finite_or(length, 0.5), 0.0, 0.95);
+    // 1.4.0 は長さを float で持っていた (同じ定数にするため、いったん float にする)
+    const double len = std::clamp(static_cast<double>(static_cast<float>(finite_or(length, 0.5))), 0.0, 0.95);
     const double dc = std::max(finite_or(decay, 2.0), 0.0);
     // 全体の歩みの数 (taps^3) で、log の距離 -ln(1 - 長さ) と減衰を割る
     const double total = std::pow(static_cast<double>(kShineTaps), kShinePasses);
