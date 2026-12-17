@@ -67,6 +67,11 @@ endfunction()
 deepglow_plugin(deepglow2 LuminaGlow)
 deepglow_plugin(deepglow2_nobuttons LuminaGlow_NoButtons)
 target_compile_definitions(deepglow2_nobuttons PRIVATE DEEPGLOW_NO_BUTTONS)
+if(MINGW)
+  # ボタンなし版は std::string を直接使わないので、リンカが文字列の関数を libstdc++ の sstream (ロケール一式) から
+  # 拾い、ファイルが 1.2 MB に膨らむ。先に文字列の部品 (string-inst) を拾わせて、1.4.0 と同じ 0.5 MB 前後にする
+  target_link_options(deepglow2_nobuttons PRIVATE "-Wl,-u,_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE15_M_replace_coldEPcyPKcyy")
+endif()
 
 # 本体の代わりにプラグインを読み込み、設定一覧 (items) をたどって検査する確認用プログラム (CI の Windows ジョブで実行)
 add_executable(deepglow_host_check ${PROJECT_SOURCE_DIR}/tools/host_check/host_check.cpp)
