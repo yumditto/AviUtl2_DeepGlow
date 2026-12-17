@@ -1,4 +1,5 @@
 #include <cmath>
+#include <utility>
 
 #include "deepglow/glow_plan.hpp"
 #include "test_helpers.hpp"
@@ -89,12 +90,12 @@ GlowSettings settings(double radius) {
 bool is_multiple(int v, int a) { return a > 0 && v % a == 0; }
 }  // namespace
 
-TEST_CASE("glow_plan: 縦横比 1 は写すだけ (変換なし)、作業空間 = キャンバス (S8)") {
+TEST_CASE("glow_plan: 縦横比 1 は写すだけ (変換なし)、作業空間 = キャンバスを偶数に揃えた大きさ (1.4.0 と同じ)") {
     auto s = settings(100.0);
     s.angle_deg = 37.0;  // 均等なら角度は関係ない
     const auto p = make_glow_plan(s, {301, 101}, true);  // キャンバス 701x501
     CHECK(!p.main.warp.stretched);
-    CHECK((p.main.warp.work == Size{701, 501}));
+    CHECK((p.main.warp.work == Size{702, 502}));
     CHECK(near(p.main.warp.origin[0], 350.5) && near(p.main.warp.origin[1], 250.5));
     CHECK(p.main.warp.taps == 1);
     CHECK(p.main.pyramid.size.size() == p.main.weights_rgb.size());
@@ -111,6 +112,43 @@ TEST_CASE("glow_plan: 段 0 を合成で作るのは 変換なし・開始段 0�
     s.downsample = 0;
     s.radius = 3.0;  // 段が少ない
     CHECK(!make_glow_plan(s, {640, 360}, true).fuse_level0);
+    // 1.4.0 と同じ: 筋・光条・「グローの入力」の表示があると段 0 を合成で作らない (丸いグローだけのときに限る)
+    s.radius = 100.0;
+    s.streak.enabled = true;
+    auto p = make_glow_plan(s, {640, 360}, true);
+    CHECK(!p.fuse_level0 && !p.main_only);
+    s.streak.enabled = false;
+    s.rays.enabled = true;
+    p = make_glow_plan(s, {640, 360}, true);
+    CHECK(!p.fuse_level0 && !p.main_only);
+    s.rays.enabled = false;
+    s.view_input = true;
+    CHECK(!make_glow_plan(s, {640, 360}, true).fuse_level0);
+    s.view_input = false;
+    p = make_glow_plan(s, {640, 360}, true);
+    CHECK(p.fuse_level0 && p.main_only);
+}
+
+TEST_CASE("glow_plan: 段数は偶数に揃える前の大きさで決める (1.4.0 と同じ)") {
+    auto s = settings(3000.0);
+    CHECK(make_glow_plan(s, {1000, 3}, false).main.levels() == 1);   // 3 → 1 段 (4 に揃えても段は増やさない)
+    CHECK(make_glow_plan(s, {1000, 7}, false).main.levels() == 2);
+    CHECK(make_glow_plan(s, {1000, 8}, false).main.levels() == 3);
+    CHECK(make_glow_plan(s, {1000, 15}, false).main.levels() == 3);
+    CHECK(make_glow_plan(s, {1000, 16}, false).main.levels() == 4);
+}
+
+TEST_CASE("glow_plan: 光条の太さ 0 / 0.5 / 1 で 1:32 / 1:16 / 1:8 (1.4.0 と同じ)") {
+    auto s = settings(50.0);
+    s.rays.enabled = true;
+    s.rays.length = 4.0;
+    s.rays.count = 4;
+    for (auto [th, k] : {std::pair{0.0, 32.0}, std::pair{0.5, 16.0}, std::pair{1.0, 8.0}}) {
+        s.rays.thickness = th;
+        const auto p = make_glow_plan(s, {640, 360}, true);
+        CHECK(!p.rays.empty());
+        CHECK(near(p.rays[0].warp.b[0], k, 1e-3));  // 角度 0 の線: 作業空間の 1px = キャンバスの k px
+    }
 }
 
 TEST_CASE("glow_plan: 広げる量で余白が減る (S8)") {
@@ -150,6 +188,11 @@ TEST_CASE("glow_plan: 光芒の余白は 長さ / (1 - 長さ) × 中心から�
     CHECK(shine_margin({300, 400}, sh) == static_cast<int>(std::ceil(std::hypot(300.0, 200.0))));
     sh.enabled = false;
     CHECK(shine_margin({300, 400}, sh) == 0);
+    // 広げる量は切り上げる前に掛ける (1.4.0 と同じ): 角まで 837.4 → × 3 = 2512.2 → × 0.81 = 2034.9 → 2035
+    sh.enabled = true;
+    sh.cx = 0;
+    sh.length = 0.75;
+    CHECK(shine_margin({1280, 1080}, sh, 0.81) == 2035);
 }
 
 TEST_CASE("blur_kernel: 重みの和は 1、組は線形補間の位置 (S11)") {
@@ -163,6 +206,16 @@ TEST_CASE("blur_kernel: 重みの和は 1、組は線形補間の位置 (S11)") 
     }
     const auto k = blur_kernel(1.0, 0);
     CHECK(near(k.bk0[0], 1.0) && k.bk1[1] == 0.0f);
+}
+
+TEST_CASE("blur_kernel: 品質ごとの重みが 1.4.0 と同じ (低 σ0.8・標準 σ1 は 5 タップ、高 σ1.5 は 9 タップ)") {
+    auto k = blur_kernel(quality_params(Quality::Low).blur_sigma, quality_params(Quality::Low).taps);
+    CHECK(near(k.bk0[0], 0.499116, 1e-5) && near(k.bk0[1], 1.08756, 1e-5) && near(k.bk0[2], 0.250442, 1e-5) && k.bk1[1] == 1.0f);
+    k = blur_kernel(quality_params(Quality::Standard).blur_sigma, quality_params(Quality::Standard).taps);
+    CHECK(near(k.bk0[0], 0.40262, 1e-5) && near(k.bk0[1], 1.18243, 1e-5) && near(k.bk0[2], 0.29869, 1e-5) && k.bk1[1] == 1.0f);
+    k = blur_kernel(quality_params(Quality::High).blur_sigma, quality_params(Quality::High).taps);
+    CHECK(near(k.bk0[0], 0.26656, 1e-5) && near(k.bk0[1], 1.33924, 1e-5) && near(k.bk0[2], 0.323031, 1e-5));
+    CHECK(near(k.bk0[3], 3.17429, 1e-5) && near(k.bk1[0], 0.0436894, 1e-5) && k.bk1[1] == 2.0f);
 }
 
 TEST_CASE("glow_plan: 縦横比の効きは 0 / 2 で 1:8 まで") {

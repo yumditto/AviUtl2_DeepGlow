@@ -49,6 +49,8 @@ std::vector<Size> pyramid_sizes(Size src, int levels) {
     return out;
 }
 
+Size even_size(Size s) { return {(s.width + 1) / 2 * 2, (s.height + 1) / 2 * 2}; }
+
 Pyramid make_pyramid(Size work, double center_x, double center_y, int levels) {
     Pyramid p;
     if (work.width <= 0 || work.height <= 0 || levels <= 0) return p;
@@ -62,9 +64,9 @@ Pyramid make_pyramid(Size work, double center_x, double center_y, int levels) {
         p.cy.push_back(cy);
         p.ox.push_back(ox);
         p.oy.push_back(oy);
-        // 次の段: 中心の整数部が奇数なら 1px 左 (上) に広げてから半分にする
-        ox = -(static_cast<int>(std::floor(cx)) & 1);
-        oy = -(static_cast<int>(std::floor(cy)) & 1);
+        // 次の段: 中心を四捨五入した整数が奇数なら 1px 左 (上) に広げてから半分にする
+        ox = -(static_cast<int>(std::floor(cx + 0.5)) & 1);
+        oy = -(static_cast<int>(std::floor(cy + 0.5)) & 1);
         s = {std::max(1, (s.width - ox + 1) / 2), std::max(1, (s.height - oy + 1) / 2)};
         cx = (cx - ox) * 0.5;
         cy = (cy - oy) * 0.5;

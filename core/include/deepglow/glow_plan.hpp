@@ -28,7 +28,7 @@ enum class Quality { Low = 0, Standard = 1, High = 2 };
 
 struct QualityParams {
     double blur_sigma = 1.0;    // 各段のガウス σ (その段の画素単位)
-    int taps = 3;               // 片側のタップ数
+    int taps = 2;               // 片側のタップ数 (低・標準 2、高 4)
     bool down13 = true;         // 縮小: true = 13 タップ, false = 線形補間 4 回 (4x4 平均。S11)
     bool up_tent = true;        // 拡大: true = テント 9 タップ, false = 線形補間 1 回
     double level_sigma0 = 1.25; // 段 0 のぼけ幅 (作業空間の px)。ぼかしと縮小のぼけを合わせた見積もり
@@ -58,6 +58,8 @@ inline constexpr double kStreakThinStops = 7.0;
 inline constexpr int kMaxWarpTaps = 128;
 inline constexpr double kRayGain = 0.15;    // 光条: 1 段あたり (強さ 0 のとき)。細さの平方根で割って使う (S10)
 inline constexpr int kMaxRayLines = 6;      // 光条の線 (2 本で 1 本の線) の最大数 = 12 本
+inline constexpr double kRayThinMin = 3.0;    // 光条の太さ 1 のとき 1:2^3
+inline constexpr double kRayThinStops = 2.0;  // 光条の太さ 0 で、さらに 2^2 細く (1:32)
 inline constexpr int kFuseMinLevels = 4;    // 段 0 を合成で作るのは段がこれ以上のとき (S14)
 
 struct StreakSettings {
@@ -113,6 +115,7 @@ struct GlowSettings {
     // 色収差 (半径 = True Chromatic Aberration): R の半径を (1 + a) 倍、B を 1 / (1 + a) 倍にする。光だけにかかる
     double ca_radius = 0.0;
     TintSettings tint;      // ティント (S5)
+    bool view_input = false;  // 表示 = グローの入力 (段 0 を合成で作らない)
 };
 
 // キャンバス → 作業空間の変換と、作業空間を作るときの読み取り方
@@ -149,7 +152,9 @@ struct GlowPlan {
     GlowLayer streak;    // アナモルフィックの筋 (無効なら空)
     std::vector<GlowLayer> rays;  // 光条の線 (S10。無効なら空)
     BlurKernel kernel;   // 各段のガウス (S11)
-    // 丸いグローの段 0 を合成で作る (S14): 縦横比・角度なし・開始段 0・段が kFuseMinLevels 以上
+    // 丸いグローだけ (筋・光条・「グローの入力」の表示がない)。このとき変換なしの丸いグローはキャンバスの段 0 から縮める
+    bool main_only = false;
+    // 丸いグローの段 0 を合成で作る (S14): 丸いグローだけ・縦横比・角度なし・開始段 0・段が kFuseMinLevels 以上
     bool fuse_level0 = false;
 };
 
@@ -157,7 +162,8 @@ struct GlowPlan {
 GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand);
 
 // 光芒の余白 (S13): 中心から距離 d の光は d / (1 - 長さ) まで伸びるので、元画像の角で一番遠くへ伸びる分
-int shine_margin(Size src, const ShineSettings& s);
+double shine_reach(Size src, const ShineSettings& s);       // 伸びる距離 (px、切り上げ前)
+int shine_margin(Size src, const ShineSettings& s, double amount = 1.0);  // 伸びる距離 × 広げる量を切り上げた余白
 
 // 縦横比 (0〜2) → 角度の軸方向と直角方向の広がり (大きい方が 1)
 void aspect_axes(double aspect, double& kx, double& ky);

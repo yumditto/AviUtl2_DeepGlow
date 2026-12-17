@@ -11,9 +11,9 @@ namespace deepglow {
 QualityParams quality_params(Quality q) {
     switch (q) {
         case Quality::Low: return {0.8, 2, false, false, 1.0};
-        case Quality::High: return {1.5, 5, true, true, 1.7};
+        case Quality::High: return {1.5, 4, true, true, 1.7};
         case Quality::Standard:
-        default: return {1.0, 3, true, true, 1.25};
+        default: return {1.0, 2, true, true, 1.25};
     }
 }
 
@@ -48,10 +48,10 @@ BlurKernel blur_kernel(double sigma, int taps) {
     return k;
 }
 
-int shine_margin(Size src, const ShineSettings& s) {
-    if (!s.enabled || src.width <= 0 || src.height <= 0) return 0;
+double shine_reach(Size src, const ShineSettings& s) {
+    if (!s.enabled || src.width <= 0 || src.height <= 0) return 0.0;
     const double len = std::clamp(std::isfinite(s.length) ? s.length : 0.0, 0.0, 0.95);
-    if (len <= 0.0) return 0;
+    if (len <= 0.0) return 0.0;
     const double cx = std::isfinite(s.cx) ? s.cx : 0.0, cy = std::isfinite(s.cy) ? s.cy : 0.0;
     double far = 0.0;
     for (int i = 0; i < 4; ++i) {
@@ -59,7 +59,11 @@ int shine_margin(Size src, const ShineSettings& s) {
         const double y = ((i & 2) ? 0.5 : -0.5) * src.height - cy;
         far = std::max(far, std::hypot(x, y));
     }
-    const double want = std::ceil(far * len / (1.0 - len));
+    return far * len / (1.0 - len);
+}
+
+int shine_margin(Size src, const ShineSettings& s, double amount) {
+    const double want = std::ceil(shine_reach(src, s) * std::max(amount, 0.0));
     return want >= kMaxTextureSize ? kMaxTextureSize : static_cast<int>(want);
 }
 
@@ -152,6 +156,7 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
 
     // 作業空間の (揃える前の) 大きさと変換
     Size raw = canvas;
+    Size count_size = canvas;  // 段数を決める大きさ
     if (std::fabs(kx - ky) > 1e-9) {
         const double sx = m / kx, sy = m / ky;  // 作業空間で縮める率 (どちらも 1 以下、片方は 1)
         const double th = finite_or(in.angle_deg, 0.0) * std::numbers::pi / 180.0;
@@ -167,9 +172,10 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
         }
         const double hx = (std::fabs(a00) * canvas.width + std::fabs(a01) * canvas.height) * 0.5;
         const double hy = (std::fabs(a10) * canvas.width + std::fabs(a11) * canvas.height) * 0.5;
-        // 偶数に揃える (キャンバス中心 = 作業空間の中心が画素の境目に来る)
-        const auto even = [](double v) { return std::max(2, (static_cast<int>(std::ceil(v - 1e-6)) + 1) / 2 * 2); };
-        raw = {even(2.0 * hx), even(2.0 * hy)};
+        // 段数は揃える前の大きさで決め (1.4.0 と同じ)、作業空間は偶数に揃える (キャンバス中心 = 作業空間の中心が画素の境目に来る)
+        const auto up = [](double v) { return std::max(1, static_cast<int>(std::ceil(v - 1e-6))); };
+        count_size = {up(2.0 * hx), up(2.0 * hy)};
+        raw = {std::max(2, (count_size.width + 1) / 2 * 2), std::max(2, (count_size.height + 1) / 2 * 2)};
         // 作業空間の 1 画素はキャンバスで「B の列ベクトル」の範囲を覆う (短い方は必ず 1px)
         const bool x_major = sx <= sy;
         const double major = x_major ? 1.0 / sx : 1.0 / sy;
@@ -180,7 +186,7 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
     }
 
     // 段と重み。R/G/B の半径倍率ごとに段の重みを求め、いちばん多い段数に揃える
-    const int by_size = pyramid_levels(1e300, raw, 1.0);
+    const int by_size = pyramid_levels(1e300, count_size, 1.0);
     const double target = in.radius * m * 0.5;  // いちばん外側の段の σ (作業空間の px)
     std::vector<double> wt = level_weights(in, target, q.level_sigma0, by_size);
     std::array<std::vector<double>, 3> wc;
@@ -192,8 +198,9 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
     }
     const int levels = static_cast<int>(n);
 
-    // S8: 作業空間は揃えない。変換なしならキャンバスそのもの (キャンバスの段 0 をそのまま段 0 に使う)
-    w.work = raw;
+    // S8: 作業空間は 2^n に揃えない。変換なしならキャンバスを偶数に揃えた大きさ (キャンバスは左上に置く。
+    // 段数は揃える前の大きさで決める。1.4.0 と同じ)
+    w.work = w.stretched ? raw : even_size(raw);
     w.origin[0] = static_cast<float>(w.stretched ? w.work.width / 2 : canvas.width * 0.5);
     w.origin[1] = static_cast<float>(w.stretched ? w.work.height / 2 : canvas.height * 0.5);
     layer.pyramid = make_pyramid(w.work, w.origin[0], w.origin[1], levels);
@@ -247,7 +254,7 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     if (can_expand && s.expand) {
         const double amount = std::clamp(finite_or(s.expand_amount, 1.0), 0.0, 1.0);
         const int glow = glow_margin(std::max({radius, streak_len, ray_len}), src, kTailFactor * amount);
-        const int shine = static_cast<int>(std::ceil(shine_margin(src, s.shine) * amount));
+        const int shine = shine_margin(src, s.shine, amount);  // 広げる量を掛けてから切り上げる (1.4.0 と同じ)
         plan.margin = clamp_margin(std::max(glow, shine), src);
     }
     plan.canvas = expanded_size(src, plan.margin);
@@ -269,8 +276,6 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     }
     main.tint = &s.tint;
     plan.main = build_layer(main, plan.canvas, plan.quality);
-    plan.fuse_level0 = !plan.main.empty() && !plan.main.warp.stretched && plan.main.start_level == 0 &&
-                       plan.main.levels() >= kFuseMinLevels;
 
     if (streak_on && streak_len > 0.0) {
         LayerInput st;
@@ -287,7 +292,8 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
         const double short_ratio = std::clamp(finite_or(s.rays.short_ratio, 1.0), 0.0, 1.0);
         LayerInput rl;
         rl.kx = 1.0;
-        rl.ky = std::exp2(-1.0 - (kStreakThinStops - 1.0) * (1.0 - std::clamp(finite_or(s.rays.thickness, 0.5), 0.0, 1.0)));
+        // 光条の太さ: 0 → 1:32、0.5 → 1:16、1 → 1:8 (筋より太めで、変化も穏やか)
+        rl.ky = std::exp2(-kRayThinMin - kRayThinStops * (1.0 - std::clamp(finite_or(s.rays.thickness, 0.5), 0.0, 1.0)));
         rl.falloff = std::clamp(finite_or(s.rays.falloff, 2.75), 0.5, 4.0);
         rl.gain = kRayGain / std::sqrt(rl.ky);
         for (int i = 0; i < lines; ++i) {
@@ -299,6 +305,10 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
             if (!layer.empty()) plan.rays.push_back(std::move(layer));
         }
     }
+    // 丸いグローの段 0 を合成で作る (S14): 丸いグローだけのとき (筋・光条・「グローの入力」の表示がない) に限る
+    plan.main_only = plan.streak.empty() && plan.rays.empty() && !s.view_input;
+    plan.fuse_level0 = plan.main_only && !plan.main.empty() && !plan.main.warp.stretched && plan.main.start_level == 0 &&
+                       plan.main.levels() >= kFuseMinLevels;
     return plan;
 }
 

@@ -463,52 +463,66 @@ const ItemInfo* find_item(const std::wstring& key) {
 }
 
 struct WriteResult {
-    int ok = 0;
+    int ok = 0;  // 書けた (今の値と同じで書かなかったものも数える)
     std::vector<std::wstring> failed;
 };
 
-// 1 項目を書く。value は「書きたい値」の正規の形 (トラックバー: 数、チェック: 0/1、色: 16 進、選択: 選択肢の名前か値)
-void write_item(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const ItemInfo& it, const std::wstring& value,
+// 書きたい値。トラックバー・チェック・色・選択は number (選択は値、色は 0xRRGGBB)、ファイルは text
+struct Target {
+    double number = 0.0;
+    std::wstring text;
+};
+
+Target default_target(const ItemInfo& it) { return {it.def, L""}; }
+
+// プリセットの値の文字列 (トラックバー: 数, チェック: 0/1, 色: 16 進, 選択: 名前か値) → 書きたい値
+Target preset_target(const ItemInfo& it, const std::wstring& value) {
+    Target t = default_target(it);
+    const std::string v8 = deepglow::to_utf8(value);
+    double num = 0.0;
+    if (it.type == L"track2") {
+        if (deepglow::parse_number(v8, num)) t.number = num;
+    } else if (it.type == L"check") {
+        t.number = (v8 == "1" || v8 == "true") ? 1.0 : 0.0;
+    } else if (it.type == L"color2") {
+        unsigned rgb = 0;
+        if (deepglow::parse_color(v8, rgb)) t.number = static_cast<double>(rgb);
+    } else if (it.type == L"select") {
+        for (auto* o = it.list; o && o->name; ++o)
+            if (value == o->name || (deepglow::parse_number(v8, num) && static_cast<int>(num) == o->value)) t.number = o->value;
+    } else {
+        t.text = value;
+    }
+    return t;
+}
+
+// 1 項目を書く (1.4.0 と同じ): 今の値を読み、その書き方に合わせた文字列が今の値と同じなら書かない。
+// ファイルはいつも書く。書けなければ代わりの書き方を試す
+void write_item(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const ItemInfo& it, const Target& target,
                 WriteResult& r) {
     const char* cur_raw = edit->get_object_item_value ? edit->get_object_item_value(object, effect, it.key.c_str()) : nullptr;
     const std::string cur = cur_raw ? cur_raw : "";
-    const std::string v8 = deepglow::to_utf8(value);
     std::vector<std::string> tries;
-    double num = 0.0;
+    bool always = false;
     if (it.type == L"track2") {
-        if (!deepglow::parse_number(v8, num)) num = it.def;
-        tries.push_back(deepglow::format_track(num, cur, it.step));
-        tries.push_back(deepglow::format_fixed(num, deepglow::decimals_for_step(it.step)));
+        tries = deepglow::track_candidates(target.number, it.step, cur);
     } else if (it.type == L"check") {
-        const bool on = v8 == "1" || v8 == "true";
-        tries.push_back(on ? "1" : "0");
+        tries = deepglow::check_candidates(target.number != 0.0, cur);
     } else if (it.type == L"color2") {
-        unsigned rgb = 0;
-        if (!deepglow::parse_color(v8, rgb)) rgb = static_cast<unsigned>(it.def);
-        tries.push_back(deepglow::format_color(rgb, cur));
-        tries.push_back(deepglow::format_color(rgb, ""));
+        tries = deepglow::color_candidates(static_cast<unsigned>(target.number), cur);
     } else if (it.type == L"select") {
-        // 選択肢の名前 → 値。今の値が数なら数で、名前なら名前で書く
-        int sel = static_cast<int>(it.def);
+        const int sel = static_cast<int>(target.number);
         std::wstring name;
-        bool found = false;
-        for (auto* o = it.list; o && o->name; ++o) {
-            if (value == o->name || (deepglow::parse_number(v8, num) && static_cast<int>(num) == o->value)) {
-                sel = o->value;
-                name = o->name;
-                found = true;
-                break;
-            }
-        }
-        if (!found)
-            for (auto* o = it.list; o && o->name; ++o)
-                if (o->value == sel) name = o->name;
-        const std::string as_num = std::to_string(sel), as_name = deepglow::to_utf8(name);
-        double dummy = 0.0;
-        if (deepglow::parse_number(cur, dummy)) tries = {as_num, as_name};
-        else tries = {as_name, as_num};
+        for (auto* o = it.list; o && o->name; ++o)
+            if (o->value == sel) name = o->name;
+        tries = deepglow::select_candidates(sel, deepglow::to_utf8(name), cur);
     } else {
-        tries.push_back(v8);
+        tries = {deepglow::to_utf8(target.text)};
+        always = true;
+    }
+    if (!always && tries.front() == cur) {
+        ++r.ok;
+        return;
     }
     for (const auto& t : tries) {
         if (edit->set_object_item_value && edit->set_object_item_value(object, effect, it.key.c_str(), t.c_str())) {
@@ -517,19 +531,7 @@ void write_item(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const 
         }
     }
     r.failed.push_back(it.key + L" (今の値: \"" + deepglow::from_utf8(cur) + L"\" / 書こうとした値: \"" +
-                       deepglow::from_utf8(tries.empty() ? std::string() : tries.front()) + L"\")");
-}
-
-std::wstring default_text(const ItemInfo& it) {
-    if (it.type == L"track2") return deepglow::from_utf8(deepglow::format_fixed(it.def, deepglow::decimals_for_step(it.step)));
-    if (it.type == L"color2") return deepglow::from_utf8(deepglow::format_color(static_cast<unsigned>(it.def), ""));
-    if (it.type == L"file") return L"";
-    return std::to_wstring(static_cast<int>(it.def));
-}
-
-void reset_items_in_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const std::wstring& group, WriteResult& r) {
-    for (const auto& it : g_items)
-        if (it.group == group) write_item(edit, object, effect, it, default_text(it), r);
+                       deepglow::from_utf8(tries.front()) + L"\")");
 }
 
 void report(const std::wstring& what, const WriteResult& r) {
@@ -538,50 +540,73 @@ void report(const std::wstring& what, const WriteResult& r) {
         return;
     }
     std::wstring list;
-    for (const auto& f : r.failed) list += (list.empty() ? L"" : L", ") + f;
-    log_error(DG_LOG L"%ls: %d 項目は書けたが、%lu 項目は書けなかった: %ls", what.c_str(), r.ok,
-              static_cast<unsigned long>(r.failed.size()), list.c_str());
+    for (const auto& f : r.failed) list += (list.empty() ? L"" : L" / ") + f;
+    log_warn(DG_LOG L"%ls: %d 項目は書けたが、%lu 項目は書けなかった: %ls", what.c_str(), r.ok,
+             static_cast<unsigned long>(r.failed.size()), list.c_str());
 }
 
 void reset_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR group) {
     if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
     WriteResult r;
-    reset_items_in_group(edit, object, effect, group, r);
+    for (const auto& it : g_items)
+        if (it.group == group) write_item(edit, object, effect, it, default_target(it), r);
     report(std::wstring(L"「") + group + L"」を初期値に戻した", r);
 }
 
 void apply_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
     if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
     const auto& list = deepglow::presets();
-    int index = preset_kind.value;  // ボタンの呼び出し時には今の値に更新されている
+    // 種類: 本体の今の値が選択肢の値 ("0"〜) か名前と同じ文字列ならそれ。読めなければ項目の値 (ボタンの呼び出し時に更新されている)
+    int index = preset_kind.value;
     if (edit->get_object_item_value) {
         if (const char* v = edit->get_object_item_value(object, effect, L"プリセット::種類")) {
-            const std::wstring w = deepglow::from_utf8(v);
-            double num = 0.0;
-            if (deepglow::parse_number(v, num)) index = static_cast<int>(num);
+            const std::string s8 = v;
+            const std::wstring w = deepglow::from_utf8(s8);
             for (std::size_t i = 0; i < list.size(); ++i)
-                if (w == list[i].name) index = static_cast<int>(i);
+                if (s8 == std::to_string(i) || w == list[i].name) {
+                    index = static_cast<int>(i);
+                    break;
+                }
         }
     }
     if (index < 0 || index >= static_cast<int>(list.size())) index = 0;
     const auto& preset = list[static_cast<std::size_t>(index)];
-    WriteResult r;
-    // 見た目のグループと項目をいったん初期値に戻してから、プリセットの値を書く (前のプリセットの値を残さない)
-    for (const wchar_t* g : deepglow::preset_reset_groups()) reset_items_in_group(edit, object, effect, g, r);
-    for (const wchar_t* k : deepglow::preset_reset_items())
-        if (const ItemInfo* it = find_item(k)) write_item(edit, object, effect, *it, default_text(*it), r);
+    // 見た目のグループと項目は初期値、プリセットにある項目はその値。項目の並び順に、変わる項目だけを書く (前のプリセットの値を残さない)
+    std::vector<std::pair<const ItemInfo*, Target>> plan;
+    auto set_target = [&](const ItemInfo& it, const Target& t) {
+        for (auto& [p, v] : plan)
+            if (p == &it) return void(v = t);
+        plan.emplace_back(&it, t);
+    };
+    for (const auto& it : g_items) {
+        bool reset = false;
+        for (const wchar_t* g : deepglow::preset_reset_groups()) reset = reset || it.group == g;
+        for (const wchar_t* k : deepglow::preset_reset_items()) reset = reset || it.key == k;
+        if (reset) set_target(it, default_target(it));
+    }
     for (const auto& pv : preset.values)
-        if (const ItemInfo* it = find_item(pv.key)) write_item(edit, object, effect, *it, pv.value, r);
+        if (const ItemInfo* it = find_item(pv.key)) set_target(*it, preset_target(*it, pv.value));
+    WriteResult r;
+    for (const auto& it : g_items)
+        for (const auto& [p, t] : plan)
+            if (p == &it) write_item(edit, object, effect, it, t, r);
     report(std::wstring(L"プリセット「") + preset.name + L"」を適用した", r);
 }
 
+// 設定をログに出す (1.4.0 と同じ): このオブジェクトのエイリアス (保存される形) を 1 行ずつ出す
 void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
-    if (!edit || !object || !edit->get_object_item_value) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
+    if (!edit || !object || !edit->get_object_alias) return;
+    const char* alias = edit->get_object_alias(object);
+    const std::wstring text = deepglow::from_utf8(alias ? alias : "");
     log_info(DG_LOG L"設定 (effect=%ls) ここから", effect ? effect : L"");
-    for (const auto& it : g_items) {
-        const char* v = edit->get_object_item_value(object, effect, it.key.c_str());
-        const std::wstring line = it.key + L"=" + (v ? deepglow::from_utf8(v) : std::wstring(L"(取れない)"));
-        log_info(L"  %ls", line.c_str());
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        std::size_t nl = text.find(L'\n', pos);
+        if (nl == std::wstring::npos) nl = text.size();
+        std::wstring line = text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty()) log_info(L"  %ls", line.c_str());
+        pos = nl + 1;
     }
     log_info(DG_LOG L"設定 ここまで");
 }
@@ -594,12 +619,12 @@ void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, 
 void log_diag_if_changed(FILTER_PROC_VIDEO* video, ID3D11Texture2D* src, bool is_filter, const deepglow::GlowPlan& plan) {
     wchar_t buf[700];
     std::swprintf(buf, 700,
-                  L"種別=%ls 元画像=%ls 余白=%d → %dx%d | グロー: 作業空間=%dx%d 読み取り×%d 段数=%lu 開始段=%d%ls | "
+                  L"種別=%ls 元画像=%ls 余白=%d → %dx%d | グロー: 作業空間=%dx%d 読み取り×%d 段数=%lu 開始段=%d | "
                   L"筋: 作業空間=%dx%d 読み取り×%d 段数=%lu | 光条: 線=%lu | 半径=%.1f",
                   is_filter ? L"フィルタオブジェクト" : L"オブジェクト", desc_text(src).c_str(), plan.margin, plan.canvas.width,
                   plan.canvas.height, plan.main.warp.work.width, plan.main.warp.work.height, plan.main.warp.taps,
                   static_cast<unsigned long>(plan.main.weights.size()), plan.main.start_level,
-                  plan.fuse_level0 ? L" (段 0 は合成で)" : L"", plan.streak.warp.work.width, plan.streak.warp.work.height,
+                  plan.streak.warp.work.width, plan.streak.warp.work.height,
                   plan.streak.warp.taps, static_cast<unsigned long>(plan.streak.weights.size()),
                   static_cast<unsigned long>(plan.rays.size()), radius.value);
     std::wstring text = buf;
@@ -738,14 +763,15 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         settings.tint.gradient.push_back({std::clamp(tint_middle_pos.value, 0.0, 1.0), color_of(cs, tint_middle)});
         settings.tint.gradient.push_back({1.0, color_of(cs, tint_outer)});
     }
+    settings.view_input = view.value == kGlowInput;
     const auto plan = deepglow::make_glow_plan(settings, src_size, !is_filter);
     if (diag_log.value) log_diag_if_changed(video, src, is_filter, plan);
     const deepglow::Size canvas = plan.canvas;
     const float ccx = static_cast<float>(canvas.width) * 0.5f, ccy = static_cast<float>(canvas.height) * 0.5f;
 
     // 出現 (S13)・ちらつき (S10)
-    const auto rv = deepglow::reveal(reveal_amount.value / 100.0, threshold.value);
-    const double fl_seed = flicker_seed.value + (flicker_per_object.value ? obj_index * 17.0 : 0.0);
+    const auto rv = deepglow::reveal(reveal_amount.value / 100.0, threshold.value, threshold_soft.value);
+    const double fl_seed = flicker_seed.value + (flicker_per_object.value ? obj_index * 1000.0 : 0.0);
     const double flicker = deepglow::flicker_gain(static_cast<deepglow::FlickerType>(std::clamp(flicker_type.value, 0, 2)),
                                                   flicker_strength.value / 100.0, flicker_speed.value, fl_seed, time);
     const double light_gain = rv.gain * flicker;
@@ -754,10 +780,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     const bool view_input = view.value == kGlowInput;
     const float opacity = static_cast<float>(std::clamp(source_opacity.value / 100.0, 0.0, 1.0));
     const bool shine_active = shine_on.value;
-    const bool source_flicker = flicker_source.value && flicker_type.value != 0;
-    // 光が無く、元画像もそのまま出すなら何もしない
+    const bool source_flicker = flicker_source.value && flicker_type.value != 0 && flicker_strength.value > 0.0;
+    // 光が無く、元画像の不透明度も 100% なら何もしない (1.4.0 と同じ。このとき元画像はちらつかせない)
     if (plan.main.empty() && plan.streak.empty() && plan.rays.empty() && !shine_active && view.value == kFinal &&
-        opacity >= 1.0f && !source_flicker)
+        opacity >= 1.0f)
         return true;
 
     Pipeline& gpu = pipeline();
@@ -836,7 +862,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     gp.streak_twinkle = {static_cast<float>(streak_twinkle.value / 100.0), static_cast<float>(streak_twinkle_speed.value)};
     gp.rays_twinkle = {static_cast<float>(rays_twinkle.value / 100.0), static_cast<float>(rays_twinkle_speed.value)};
     gp.twinkle.cell = static_cast<float>(twinkle_cell.value);
-    gp.twinkle.seed = static_cast<float>(twinkle_seed.value + obj_index * 13.0);  // 個別オブジェクトは 1 つずつ変える
+    gp.twinkle.seed = static_cast<float>(twinkle_seed.value + obj_index * 1000.0);  // 個別オブジェクトは 1 つずつ変える
     gp.twinkle.time = static_cast<float>(time);
     // 光芒 (S13): 中心はキャンバスの中心 (= オブジェクト / 画面の中心) + X / Y
     if (shine_active) {
@@ -922,7 +948,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     set_color(cp.streak_color, color_of(cs, streak_color), std::exp2(streak_strength.value) * exposure_k * light_gain);
     set_color(cp.rays_color, color_of(cs, rays_color), std::exp2(rays_strength.value) * exposure_k * light_gain);
     if (shine_active) {
-        set_color(cp.shine_color, color_of(cs, shine_color), std::exp2(shine_strength.value) * exposure_k * light_gain);
+        set_color(cp.shine_color, color_of(cs, shine_color), std::exp2(shine_strength.value + 1.0) * exposure_k * light_gain);
         cp.shine_mura = static_cast<float>(shine_mura.value / 100.0);
         cp.shine_mura_count = static_cast<float>(shine_mura_count.value);
         cp.shine_mura_time = static_cast<float>(time * shine_mura_speed.value);

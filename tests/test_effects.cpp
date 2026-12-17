@@ -28,6 +28,13 @@ TEST_CASE("flicker: なし・強さ 0 は 1、同じ時刻は同じ値、範囲�
     CHECK(flicker_gain(FlickerType::Smooth, 0.5, 8, 1, 0.37) != flicker_gain(FlickerType::Smooth, 0.5, 8, 2, 0.37));
 }
 
+TEST_CASE("flicker: 1.4.0 と同じ値 (疑似 GPU で 1.4.0 を動かして記録した値)") {
+    CHECK(near(flicker_gain(FlickerType::Smooth, 0.5, 8, 3, 2.5), 0.84897, 1e-5));
+    CHECK(near(flicker_gain(FlickerType::Smooth, 0.5, 8, 1003, 2.5), 0.76882, 1e-5));
+    CHECK(near(flicker_gain(FlickerType::Smooth, 0.5, 8, 2003, 2.5), 0.67571, 1e-5));
+    CHECK(near(flicker_gain(FlickerType::Smooth, 0.5, 8, 3003, 2.5), 0.79606, 1e-5));
+}
+
 TEST_CASE("flicker: 点滅はほとんどの時間明るく、ときどき大きく暗くなる") {
     int dark = 0;
     const int n = 6000;
@@ -71,14 +78,19 @@ TEST_CASE("position_mask: 線形は角度の向きへ弱まる (角度 0 で右)
     CHECK(position_mask_value(m, 70, 70) < 0.01);
 }
 
-TEST_CASE("reveal: 100% は設定のまま、0% は光らない、途中は単調") {
-    auto r = reveal(1.0, 0.3);
+TEST_CASE("reveal: 100% は設定のまま、0% は 1 + しきい値の幅で光らない、途中は単調 (1.4.0 と同じ値)") {
+    auto r = reveal(1.0, 0.3, 0.25);
     CHECK(near(r.threshold, 0.3) && near(r.gain, 1.0));
-    r = reveal(0.0, 0.3);
-    CHECK(near(r.threshold, 1.0) && near(r.gain, 0.0));
+    r = reveal(0.0, 0.3, 0.25);
+    CHECK(near(r.threshold, 1.25) && near(r.gain, 0.0));
+    r = reveal(0.5, 0.3, 0.25);  // 1.4.0: しきい値 0.775、倍率 0.25
+    CHECK(near(r.threshold, 0.775) && near(r.gain, 0.25));
+    r = reveal(0.25, 1.0, 0.25);  // 1.4.0: 1.21094
+    CHECK(near(r.threshold, 1.2109375));
+    CHECK(near(reveal(0.0, 0.0, 0.81).threshold, 1.81));
     double prev_g = -1, prev_t = 2;
     for (int i = 0; i <= 20; ++i) {
-        const auto x = reveal(i / 20.0, 0.1);
+        const auto x = reveal(i / 20.0, 0.1, 0.25);
         CHECK(x.gain >= prev_g && x.threshold <= prev_t);
         prev_g = x.gain;
         prev_t = x.threshold;
@@ -89,7 +101,9 @@ TEST_CASE("shine_passes: 全体で 1 / (1 - 長さ) まで伸びる") {
     const auto p = shine_passes(0.5, 2.0);
     double total = 0.0;
     for (const auto& s : p) total += s.step * (kShineTaps - 1);
-    CHECK(near(std::exp(total), 2.0, 1e-5));
+    CHECK(near(std::exp(total), std::exp2(511.0 / 512.0), 1e-5));  // 1.4.0 と同じく taps^3 で割る (端の 1 歩ぶん短い)
+    CHECK(near(p[0].step, std::log(2.0) / 512.0, 1e-9));
+    CHECK(near(p[0].decay, 2.0 / 512.0, 1e-9));
     CHECK(near(p[1].step, p[0].step * kShineTaps, 1e-9));
     const auto z = shine_passes(0.0, 2.0);
     CHECK(z[0].step == 0.0f);

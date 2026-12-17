@@ -26,7 +26,8 @@ struct Reveal {
     double threshold = 0.0;  // 使うしきい値
     double gain = 1.0;       // 光に掛ける倍率
 };
-Reveal reveal(double amount, double threshold);
+// 出現 0 のしきい値は 1 + しきい値の幅 (どの色も光らない)。途中は smoothstep で上げ、光は出現の 2 乗を掛ける
+Reveal reveal(double amount, double threshold, double softness);
 
 // 光芒 (S13): 放射状のぼかし 3 回分の歩み。1 回目は 1 タップ step、2 回目は step × taps、3 回目は step × taps^2 ずつ縮める。
 // 全部で中心から距離 d の光が d / (1 - 長さ) まで伸び、先へ行くほど e^(-減衰 × 伸びた割合) で暗くなる

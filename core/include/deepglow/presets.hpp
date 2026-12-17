@@ -33,6 +33,17 @@ std::string format_track(double v, const std::string& current, double step);
 std::string format_color(unsigned rgb, const std::string& current);
 bool parse_color(const std::string& s, unsigned& rgb);   // "ffffff" / "0xffffff" / "#ffffff" / 10 進
 
+// 本体へ書く値の候補 (1.4.0 と同じ書き方)。1 つ目が本命で、今の値 current と同じ文字列なら書かない。
+// 2 つ目は 1 つ目が書けなかったときの代わり (1 つ目と同じなら付けない)
+// トラックバー: current に小数点があればその後の数字の桁数 (9 まで)、無ければ step の桁数。代わりは末尾の 0 を落とした形
+std::vector<std::string> track_candidates(double v, double step, const std::string& current);
+// チェック: current が "true" / "false" なら語で、それ以外は 0 / 1 で。代わりはもう一方
+std::vector<std::string> check_candidates(bool on, const std::string& current);
+// 色: 6 桁の 16 進。current に A〜F の大文字があれば大文字。current がちょうど 8 桁の 16 進なら末尾 2 桁 (α) を残し、代わりは 6 桁
+std::vector<std::string> color_candidates(unsigned rgb, const std::string& current);
+// 選択: current が整数 (符号付き可) なら値の数で、それ以外は名前 (UTF-8) で。代わりはもう一方
+std::vector<std::string> select_candidates(int value, const std::string& name, const std::string& current);
+
 std::string to_utf8(const std::wstring& w);
 std::wstring from_utf8(const std::string& s);
 

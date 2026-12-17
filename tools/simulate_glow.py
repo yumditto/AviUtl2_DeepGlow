@@ -3,6 +3,9 @@
 
 GPU の無い環境で、明るさの基準 (core の kBaseGain) や半径の対応を決めるのに使う。
 式を変えたら glow.hlsl・core/glow_plan と一緒にそろえること。
+
+注意 (1.4.1): この試算は S7 の式 (段を 2^n に揃える前のピラミッドなど) のままで、S8 以降の変更 (段の中心合わせ・
+段 0 の合成・光条・光芒・色空間など) は入っていない。1.4.0 と同じ動きかどうかは tools/emu_compare で確かめる。
 使い方: python3 tools/simulate_glow.py 出力.png
 """
 import math
@@ -22,8 +25,8 @@ K_STREAK_THIN_STOPS = 7.0
 K_MAX_WARP_TAPS = 128
 QUALITY = {  # blur_sigma, taps, down13, up_tent, level_sigma0
     0: (0.8, 2, False, False, 1.0),
-    1: (1.0, 3, True, True, 1.25),
-    2: (1.5, 5, True, True, 1.7),
+    1: (1.0, 2, True, True, 1.25),
+    2: (1.5, 4, True, True, 1.7),
 }
 
 

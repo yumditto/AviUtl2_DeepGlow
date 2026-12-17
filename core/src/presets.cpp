@@ -1,5 +1,6 @@
 #include "deepglow/presets.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -214,6 +215,68 @@ std::wstring from_utf8(const std::string& s) {
             out += static_cast<wchar_t>(c);
         }
     }
+    return out;
+}
+
+namespace {
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
+bool is_hex(char c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+void add_unique(std::vector<std::string>& v, std::string s) {
+    for (const auto& x : v)
+        if (x == s) return;
+    v.push_back(std::move(s));
+}
+std::string trim_zeros(std::string s) {
+    if (s.find('.') == std::string::npos) return s;
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    if (s == "-0") s = "0";
+    return s;
+}
+}  // namespace
+
+std::vector<std::string> track_candidates(double v, double step, const std::string& current) {
+    int d = decimals_for_step(step);
+    const auto dot = current.find('.');
+    if (dot != std::string::npos) {
+        d = 0;
+        for (std::size_t i = dot + 1; i < current.size() && is_digit(current[i]); ++i) ++d;
+        d = std::min(d, 9);
+    }
+    std::vector<std::string> out{format_fixed(v, d)};
+    add_unique(out, trim_zeros(format_fixed(v, decimals_for_step(step))));
+    return out;
+}
+
+std::vector<std::string> check_candidates(bool on, const std::string& current) {
+    const std::string word = on ? "true" : "false", digit = on ? "1" : "0";
+    if (current == "true" || current == "false") return {word, digit};
+    return {digit, word};
+}
+
+std::vector<std::string> color_candidates(unsigned rgb, const std::string& current) {
+    bool upper = false;
+    for (char c : current)
+        if (c >= 'A' && c <= 'F') upper = true;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), upper ? "%06X" : "%06x", rgb & 0xFFFFFFu);
+    const std::string hex6 = buf;
+    bool hex8 = current.size() == 8;
+    for (char c : current)
+        if (!is_hex(c)) hex8 = false;
+    if (!hex8) return {hex6};
+    return {hex6 + current.substr(6), hex6};
+}
+
+std::vector<std::string> select_candidates(int value, const std::string& name, const std::string& current) {
+    bool numeric = !current.empty();
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        const char c = current[i];
+        if (!(is_digit(c) || (i == 0 && (c == '+' || c == '-') && current.size() > 1))) numeric = false;
+    }
+    const std::string num = std::to_string(value);
+    std::vector<std::string> out{numeric ? num : name};
+    add_unique(out, numeric ? name : num);
     return out;
 }
 

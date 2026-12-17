@@ -73,6 +73,19 @@ TEST_CASE("make_pyramid: 中心がどの段でも同じ位置に重なる、余�
     for (double c : e.cx) CHECK(c == std::floor(c));
 }
 
+TEST_CASE("make_pyramid: 1.4.0 と同じ o (中心を四捨五入した整数の偶奇) と大きさ") {
+    // 1.4.0: キャンバス 402x403 → 段 0 は 402x404、中心 (201, 201.5)
+    const auto p = make_pyramid({402, 404}, 201.0, 201.5, 7);
+    const int ox[] = {0, -1, -1, -1, 0, -1, -1}, oy[] = {0, 0, -1, -1, 0, -1, -1};
+    const int hs[] = {404, 202, 102, 52, 26, 14, 8};
+    for (int i = 0; i < 7; ++i) {
+        CHECK(p.ox[static_cast<size_t>(i)] == ox[i]);
+        CHECK(p.oy[static_cast<size_t>(i)] == oy[i]);
+        CHECK(p.size[static_cast<size_t>(i)].height == hs[i]);
+    }
+    CHECK((even_size({401, 3}) == Size{402, 4}));
+}
+
 TEST_CASE("level_uv_map: 段 0 の中心は各段の中心へ") {
     const auto p = make_pyramid({701, 501}, 350.5, 250.5, 6);
     for (int l = 0; l < 6; ++l) {

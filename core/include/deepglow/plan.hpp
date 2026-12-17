@@ -17,6 +17,9 @@ struct Size {
     friend bool operator==(const Size&, const Size&) = default;
 };
 
+// 幅・高さを偶数に切り上げた大きさ (キャンバスの段 0 の大きさ。1.4.0 と同じ)
+Size even_size(Size s);
+
 // 余白 margin を上下左右に付けた大きさ
 Size expanded_size(Size src, int margin);
 
@@ -36,7 +39,7 @@ int pyramid_levels(double radius_px, Size src, double base_sigma = 1.0);
 std::vector<Size> pyramid_sizes(Size src, int levels);
 
 // 段を中心に揃えたピラミッド (S8)。段 i+1 の画素 k は段 i の画素 2k + o, 2k + 1 + o に対応する (o は 0 か -1)。
-// o は「段 i でのキャンバス中心の位置」の整数部の偶奇で決め、どの段でもキャンバス中心が同じ形 (画素の境目 / 中心) に来るようにする。
+// o は「段 i でのキャンバス中心の位置」を四捨五入した整数の偶奇で決め、どの段でもキャンバス中心が同じ形 (画素の境目 / 中心) に来るようにする。
 // 余白は各段で 1px 以下 (S7 までは 2^(段数-1) の倍数まで広げていた)
 struct Pyramid {
     std::vector<Size> size;       // 段ごとの大きさ

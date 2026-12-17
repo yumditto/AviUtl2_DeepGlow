@@ -100,7 +100,11 @@ ColorSpace make_color_space(InputSpace in, WorkSpace work) {
         case InputSpace::DisplayP3: prim = &kP3; break;
         case InputSpace::Rec2020: cs.transfer = 1; cs.gamma = 2.4; prim = &kRec2020; break;
         case InputSpace::LinearSrgb: cs.transfer = 2; break;
-        case InputSpace::Raw: cs.transfer = 2; return cs;  // 値のまま計算 (計算の色空間も使わない)
+        case InputSpace::Raw:  // 値のまま計算 (計算の色空間も使わない。輝度の係数は sRGB の原色から)
+            cs.transfer = 2;
+            luma_of(kSrgb, cs.luma_in);
+            luma_of(kSrgb, cs.luma_w);
+            return cs;
     }
     luma_of(*prim, cs.luma_in);
     const Primaries* wp = work == WorkSpace::Rec2020 ? &kRec2020 : (work == WorkSpace::AcesCg ? &kAp1 : prim);

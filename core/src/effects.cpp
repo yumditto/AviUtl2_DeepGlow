@@ -10,47 +10,64 @@ namespace {
 
 double finite_or(double v, double fallback) { return std::isfinite(v) ? v : fallback; }
 
-// 整数 2 つから 0〜1 の疑似乱数
-double hash01(std::int64_t a, std::int64_t b) {
-    std::uint64_t x = static_cast<std::uint64_t>(a) * 0x9E3779B97F4A7C15ull ^ (static_cast<std::uint64_t>(b) + 0x632BE59BD9B4E019ull);
-    x ^= x >> 31;
-    x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27;
-    x *= 0x94D049BB133111EBull;
-    x ^= x >> 33;
-    return static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+// splitmix64 の仕上げで 0〜1 の疑似乱数 (1.4.0 と同じ: z = 種 × C1 + C2 + i × 黄金比)
+constexpr std::uint64_t kSeedMul = 0xD1B54A32D192ED03ull;
+constexpr std::uint64_t kSeedAdd = 0x632BE59BD9B4E019ull;
+constexpr std::uint64_t kGolden = 0x9E3779B97F4A7C15ull;
+
+double mix01(std::uint64_t z) {
+    z ^= z >> 30;
+    z *= 0xBF58476D1CE4E5B9ull;
+    z ^= z >> 27;
+    z *= 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return static_cast<double>(static_cast<std::int64_t>(z >> 11)) * 0x1p-53;
 }
 
-// なめらかな 1 次元のノイズ (0〜1)
+std::uint64_t seed_base(std::int64_t seed) { return static_cast<std::uint64_t>(seed) * kSeedMul + kSeedAdd; }
+
+// なめらかな 1 次元のノイズ (0〜1)。整数の位置ごとの乱数を smoothstep でつなぐ
 double value_noise(double x, std::int64_t seed) {
-    const double i = std::floor(x);
-    const double f = x - i;
-    const double u = f * f * (3.0 - 2.0 * f);
-    const auto k = static_cast<std::int64_t>(i);
-    return hash01(k, seed) * (1.0 - u) + hash01(k + 1, seed) * u;
+    const double fl = std::floor(x);
+    const auto i = static_cast<std::uint64_t>(static_cast<std::int64_t>(fl));
+    const double f = x - fl;
+    const double w = (3.0 - (f + f)) * (f * f);
+    const std::uint64_t b = seed_base(seed);
+    const double u0 = mix01(i * kGolden + b);
+    const double u1 = mix01(i * kGolden + kGolden + b);
+    return u0 * (1.0 - w) + u1 * w;
 }
 
 }  // namespace
 
 double flicker_gain(FlickerType type, double strength, double speed, double seed, double t) {
-    const double s = std::clamp(finite_or(strength, 0.0), 0.0, 1.0);
+    if (!std::isfinite(strength) || strength < 0.0) return 1.0;
+    const double s = std::min(strength, 1.0);
     if (type == FlickerType::None || s <= 0.0) return 1.0;
-    const double x = finite_or(t, 0.0) * std::clamp(finite_or(speed, 8.0), 0.0, 1000.0);
-    const auto sd = static_cast<std::int64_t>(std::llround(finite_or(seed, 0.0) * 7919.0));
+    double sp = std::isfinite(speed) ? speed : 8.0;
+    sp = sp < 0.01 ? 0.01 : std::min(sp, 1000.0);
+    double sd = 0.0;
+    if (std::isfinite(seed)) sd = seed < -1e9 ? -7e9 : (seed > 1e9 ? 7e9 : 7.0 * seed);
+    const std::int64_t si = std::llround(sd);
+    const double x = sp * (std::isfinite(t) ? t : 0.0);
+    double v = 0.0;
     if (type == FlickerType::Smooth) {
         // 炎・ろうそく: 2 つの周期のノイズを重ねて、ゆらゆら揺れる
-        const double n = 0.65 * value_noise(x, sd) + 0.35 * value_noise(x * 2.7 + 13.1, sd + 101);
-        return 1.0 - s * n;
+        const double n1 = value_noise(x, si);
+        const double n2 = value_noise(2.7 * x + 13.1, si + 101);
+        v = (n2 * 0.35 + n1) / 1.35;
+    } else {
+        // 点滅 (ネオン管): 変化 1 回のうち 25% は半周期ごとに深く暗くなり (0.7〜1)、残りはわずかに揺れる (0〜0.15)
+        const double fl = std::floor(x);
+        const auto k = static_cast<std::uint64_t>(static_cast<std::int64_t>(fl));
+        if (mix01(seed_base(si + 7) + k * kGolden) < 0.25) {
+            const std::uint64_t half = 2 * k + ((x - fl) >= 0.5 ? 1 : 0);
+            v = 0.3 * mix01(half * kGolden + seed_base(si + 13)) + 0.7;
+        } else {
+            v = 0.15 * mix01(seed_base(si + 29) + k * kGolden);
+        }
     }
-    // 点滅 (ネオン管): ふだんはわずかに揺れ、ときどき (変化 1 回のうち約 15%) 急に暗くなる
-    const double i = std::floor(x);
-    const auto k = static_cast<std::int64_t>(i);
-    const double jitter = 0.1 * value_noise(x * 3.0, sd + 7);
-    if (hash01(k, sd + 31) < 0.15) {
-        const double depth = 0.6 + 0.4 * hash01(k, sd + 57);
-        return 1.0 - s * std::max(depth, jitter);
-    }
-    return 1.0 - s * jitter;
+    return 1.0 - s * std::clamp(v, 0.0, 1.0);
 }
 
 double position_mask_value(const PositionMask& m, double x, double y) {
@@ -75,14 +92,15 @@ double position_mask_value(const PositionMask& m, double x, double y) {
     return 1.0 - std::clamp(m.strength, 0.0, 1.0) * (1.0 - v);
 }
 
-Reveal reveal(double amount, double threshold) {
+Reveal reveal(double amount, double threshold, double softness) {
     const double a = std::clamp(finite_or(amount, 1.0), 0.0, 1.0);
     const double th = std::clamp(finite_or(threshold, 0.0), 0.0, 1.0);
     Reveal r;
-    // しきい値は 1 へ向けて上げる (明るい所から光り始める)。光は緩急を付けて弱める
+    // しきい値は 1 + しきい値の幅 へ向けて上げる (明るい所から光り始める)。光は出現の 2 乗で弱める
     const double t = 1.0 - a;
-    r.threshold = th + (1.0 - th) * t * (2.0 - t);
-    r.gain = a * a * (3.0 - 2.0 * a);
+    const double top = 1.0 + std::max(finite_or(softness, 0.0), 0.0);  // しきい値の幅の分だけ上まで上げると光が消える
+    r.threshold = th + (top - th) * (t * t * (3.0 - 2.0 * t));
+    r.gain = a * a;
     return r;
 }
 
@@ -90,8 +108,8 @@ std::array<ShinePass, kShinePasses> shine_passes(double length, double decay) {
     std::array<ShinePass, kShinePasses> out{};
     const double len = std::clamp(finite_or(length, 0.5), 0.0, 0.95);
     const double dc = std::max(finite_or(decay, 2.0), 0.0);
-    // 全体の歩みの数 (taps^3 - 1) で、log の距離 -ln(1 - 長さ) と減衰を割る
-    const double total = std::pow(static_cast<double>(kShineTaps), kShinePasses) - 1.0;
+    // 全体の歩みの数 (taps^3) で、log の距離 -ln(1 - 長さ) と減衰を割る
+    const double total = std::pow(static_cast<double>(kShineTaps), kShinePasses);
     const double step = -std::log(1.0 - len) / total;
     const double dec = dc / total;
     double k = 1.0;
