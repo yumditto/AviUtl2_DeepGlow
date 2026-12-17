@@ -1,0 +1,4 @@
+add_executable(deepglow_tests main.cpp test_plan.cpp test_half.cpp test_glow_plan.cpp test_mask.cpp test_color.cpp)
+target_link_libraries(deepglow_tests PRIVATE deepglow::core)
+deepglow_configure_target(deepglow_tests)
+add_test(NAME deepglow_tests COMMAND deepglow_tests)

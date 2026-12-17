@@ -1,0 +1,123 @@
+#pragma once
+// グローの計画: 設定から、GPU に渡す値 (余白・光の層ごとの作業空間・段数・段ごとの重み・品質) を決める。
+//
+// 段と重み (S2):
+//   段 i は 1/2^i に縮小して小さいガウスでぼかした画像で、作業空間で見ると σ_i ≈ level_sigma0 × 2^i のぼけ。
+//   指数 (物理的) : 段 i の重み w_i ∝ 2^(i(2 - p)) で、和は 1 / r^p で減衰する光。p = 2 (逆二乗) なら全段同じ重み。
+//                   最後の段は半径の端数に合わせて薄くし、半径を動かしても段の切り替わりで飛ばない。
+//   ガウス        : σ = 半径/2 の 1 つのガウス。隣り合う 2 段を端数で混ぜる (光の総量は元画像と同じ)。
+//
+// 光の層 (S3.1): 丸いグロー (main) と、アナモルフィックの筋 (streak) の 2 つ。どちらも次の「作業空間」で作る。
+//   作業空間は、角度 θ に回した軸ごとに縮めた空間 (縮める率 s ≤ 1)。縮めた方向ほど光が長く伸びる。
+//   キャンバス座標 x → 作業空間 u:  u = A (x - キャンバス中心) + origin,  A = S R(-θ)
+//   作業空間の大きさは 2^(段数-1) の倍数に揃える (縮小で端数が出ないので、段の位置が正確に重なる)。
+//   キャンバス中心は常に作業空間の画素の境目に来るので、縦横比を動かしても格子がずれない (ガクつかない)。
+//   作業空間を作るときは、作業空間の 1 画素が覆うキャンバスの範囲 (長さ = 1/s) を、段 0 から長さぶん読んで平均する。
+//
+// 品質 (S3): ぼかしの σ・タップ数、縮小と拡大の方式。ダウンサンプリング: 下の段を飛ばし、粗い段から光を作る。
+#include <array>
+#include <vector>
+
+#include "deepglow/color.hpp"
+#include "deepglow/plan.hpp"
+
+namespace deepglow {
+
+enum class GlowMode { Exponential = 0, Gaussian = 1 };
+enum class Quality { Low = 0, Standard = 1, High = 2 };
+
+struct QualityParams {
+    double blur_sigma = 1.0;    // 各段のガウス σ (その段の画素単位)
+    int taps = 3;               // 片側のタップ数
+    bool down13 = true;         // 縮小: true = 13 タップ, false = 線形補間 1 回 (2x2 平均)
+    bool up_tent = true;        // 拡大: true = テント 9 タップ, false = 線形補間 1 回
+    double level_sigma0 = 1.25; // 段 0 のぼけ幅 (作業空間の px)。ぼかしと縮小のぼけを合わせた見積もり
+};
+QualityParams quality_params(Quality q);
+
+// 光の強さの基準 (露出 0 のとき)。見た目で決めた値 (tools/simulate_glow.py)
+inline constexpr double kBaseGain = 0.25;    // 指数: 1 段あたり
+inline constexpr double kGaussGain = 1.0;    // ガウス: 全体 (元画像と同じ光の量)
+inline constexpr double kStreakGain = 0.15;  // 筋: 1 段あたり (強さ 0 のとき)。細さの平方根で割って使う
+// 光が見えなくなるまでの余白の係数 (最後の段の σ = 半径/2 の 4σ。縁が 8bit の 1/2 段未満になる値)
+inline constexpr double kTailFactor = 2.0;
+// 縦横比の効き: 0 / 2 で長い方と短い方の比が 2^kAspectStops (= 1:8) になる。光の幅を残してグロー感を保つ
+inline constexpr double kAspectStops = 3.0;
+// 筋の太さ: 0 → 1:2^kStreakThinStops (= 1:128)、1 → 1:2
+inline constexpr double kStreakThinStops = 7.0;
+// 作業空間を作るとき 1 画素あたり読む最大回数 (= 縮める率の下限 1/128 に対応)
+inline constexpr int kMaxWarpTaps = 128;
+
+struct StreakSettings {
+    bool enabled = false;
+    double length = 3.0;     // 長さ (半径の何倍か)
+    double thickness = 0.35; // 太さ 0〜1
+    double angle_deg = 0.0;  // 向き (0 = 横)
+};
+
+// ティント (S5)。乗算・マルチカラーは段ごとの重みに色を掛ける (段 = 光の芯から外側へ)。
+// オーバーレイ・カラー化は合成のときに光全体へかける (GPU 側)
+enum class TintMode { None = 0, Multiply = 1, Overlay = 2, Colorize = 3, Multicolor = 4 };
+
+struct TintSettings {
+    TintMode mode = TintMode::None;
+    Rgb color{1.0, 1.0, 1.0};              // 単色 (リニア)
+    std::vector<GradientStop> gradient;    // マルチカラー: 位置 0 = 芯、1 = いちばん外側 (リニア)
+    double strength = 1.0;                 // 0〜1 (0 = ティントなし)
+};
+
+struct GlowSettings {
+    double radius = 100.0;  // 半径 (px)。いちばん外側の段のぼけ幅が半径の 1/2
+    double falloff = 2.0;   // 減衰 p (指数のみ。2 = 逆二乗)
+    GlowMode mode = GlowMode::Exponential;
+    double aspect = 1.0;    // 縦横比 0〜2 (1 = 均等, 2 = 横長, 0 = 縦長)
+    double angle_deg = 0.0; // 角度 (度)。縦横比の軸を回す
+    Quality quality = Quality::Standard;
+    int downsample = 0;     // ダウンサンプリング (0 = なし, 1 = 1/2, 2 = 1/4, 3 = 1/8)
+    bool expand = true;     // オブジェクトのとき画像を広げるか
+    StreakSettings streak;  // アナモルフィックの筋
+    std::array<double, 3> rgb_radius{1.0, 1.0, 1.0};  // R/G/B の半径倍率 (S5)
+    // 色収差 (半径 = True Chromatic Aberration): R の半径を (1 + a) 倍、B を 1 / (1 + a) 倍にする。光だけにかかる
+    double ca_radius = 0.0;
+    TintSettings tint;      // ティント (S5)
+};
+
+// キャンバス → 作業空間の変換と、作業空間を作るときの読み取り方
+struct Warp {
+    bool stretched = false;       // false なら A = 単位行列 (余白を付けて写すだけ)
+    Size work;                    // 作業空間の大きさ (2^(段数-1) の倍数)
+    float a[4] = {1, 0, 0, 1};    // A (行優先: a00 a01 a10 a11)
+    float b[4] = {1, 0, 0, 1};    // B = A^-1 (作業空間 → キャンバス)
+    float origin[2] = {0, 0};     // キャンバス中心が来る作業空間の位置 (px)
+    int taps = 1;                 // 作業空間の 1 画素あたり、キャンバスの段 0 を読む回数
+    float step[2] = {0, 0};       // 読む間隔 (キャンバスの px)
+};
+
+// 光の層 1 つ分
+struct GlowLayer {
+    Warp warp;
+    int start_level = 0;         // ダウンサンプリング: この段から光を作る (これより下の段は使わない)
+    std::vector<float> weights;  // 段ごとの重み (半径倍率・ティントを掛ける前。段数 = size())。空 = この層は無し
+    // GPU に渡す段ごとの重み (R, G, B)。半径倍率で段数が増えた分も含む。start_level 未満は 0
+    std::vector<std::array<float, 3>> weights_rgb;
+    // 段の位置 (0 = 光の芯, 1 = いちばん外側)。半径から求めた実数の段数で決める (半径を動かしても飛ばない)。
+    // マルチカラーの色と、色収差 (ずらし) のずれ幅 (芯はずらさず外側ほど大きく) に使う
+    std::vector<float> level_pos;
+    bool empty() const { return weights_rgb.empty(); }
+};
+
+struct GlowPlan {
+    int margin = 0;      // オブジェクトのとき付ける余白 (px)
+    Size canvas;         // 余白を付けた後の大きさ
+    QualityParams quality;
+    GlowLayer main;      // 丸い (縦横比で楕円の) グロー
+    GlowLayer streak;    // アナモルフィックの筋 (無効なら空)
+};
+
+// can_expand: オブジェクトなら true (余白を付けられる)。フィルタオブジェクトは false
+GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand);
+
+// 縦横比 (0〜2) → 角度の軸方向と直角方向の広がり (大きい方が 1)
+void aspect_axes(double aspect, double& kx, double& ky);
+
+}  // namespace deepglow

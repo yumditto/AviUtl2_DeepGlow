@@ -1,0 +1,11 @@
+# 環境に依存しない計算 (Windows / SDK ヘッダを include しない)。Linux でもテストできるようにする
+add_library(deepglow_core STATIC
+  src/plan.cpp
+  src/half.cpp
+  src/glow_plan.cpp
+  src/mask.cpp
+  src/color.cpp
+)
+add_library(deepglow::core ALIAS deepglow_core)
+target_include_directories(deepglow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+deepglow_configure_target(deepglow_core)

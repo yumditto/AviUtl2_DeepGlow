@@ -1,0 +1,225 @@
+#include <cmath>
+
+#include "deepglow/glow_plan.hpp"
+#include "test_helpers.hpp"
+
+using namespace deepglow;
+
+namespace {
+bool near(double a, double b, double eps = 1e-4) { return std::fabs(a - b) <= eps; }
+GlowSettings gs(double radius, double falloff) {
+    GlowSettings s;
+    s.radius = radius;
+    s.falloff = falloff;
+    return s;
+}
+double sum(const std::vector<float>& w) {
+    double s = 0.0;
+    for (float v : w) s += v;
+    return s;
+}
+}  // namespace
+
+TEST_CASE("glow_plan: 半径 0 は光なし・余白なし") {
+    const auto p = make_glow_plan(gs(0.0, 2.0), {300, 100}, true);
+    CHECK(p.main.weights.empty());
+    CHECK(p.margin == 0);
+    CHECK((p.canvas == Size{300, 100}));
+}
+
+TEST_CASE("glow_plan: 余白は半径 × 2、フィルタオブジェクトは付けない") {
+    const auto p = make_glow_plan(gs(100.0, 2.0), {300, 100}, true);
+    CHECK(p.margin == 200);
+    CHECK((p.canvas == Size{700, 500}));
+    const auto f = make_glow_plan(gs(100.0, 2.0), {1920, 1080}, false);
+    CHECK(f.margin == 0);
+    CHECK((f.canvas == Size{1920, 1080}));
+}
+
+TEST_CASE("glow_plan: 段数は最後の段の σ が半径/2 に届く数") {
+    // 半径 100 → σ 50。1.25 × 2^(L-1) = 50 → L-1 = log2(40) = 5.32 → 7 段、最後の段は 0.32
+    const auto p = make_glow_plan(gs(100.0, 2.0), {300, 100}, true);
+    CHECK(p.main.weights.size() == 7);
+    CHECK(near(p.main.weights[6] / p.main.weights[0], std::log2(40.0) - 5.0, 1e-3));
+}
+
+TEST_CASE("glow_plan: 逆二乗 (p=2) は全段同じ重み") {
+    const auto p = make_glow_plan(gs(160.0, 2.0), {1920, 1080}, false);  // σ 80 = 1.25 × 64 → ちょうど 7 段
+    CHECK(p.main.weights.size() == 7);
+    for (float w : p.main.weights) CHECK(near(w, kBaseGain));
+}
+
+TEST_CASE("glow_plan: 減衰を強くすると外側の段が軽くなる") {
+    const auto p = make_glow_plan(gs(160.0, 3.0), {1920, 1080}, false);
+    CHECK(near(p.main.weights[1] / p.main.weights[0], 0.5));
+    const auto q = make_glow_plan(gs(160.0, 1.0), {1920, 1080}, false);
+    CHECK(near(q.main.weights[1] / q.main.weights[0], 2.0));
+}
+
+TEST_CASE("glow_plan: 半径を少しずつ動かしても光の総量が飛ばない") {
+    double prev = sum(make_glow_plan(gs(1.0, 2.0), {1920, 1080}, false).main.weights);
+    for (double r = 1.05; r < 1500.0; r *= 1.05) {
+        const double cur = sum(make_glow_plan(gs(r, 2.0), {1920, 1080}, false).main.weights);
+        CHECK(cur >= prev - 1e-6);                  // 半径を大きくすると光は減らない
+        CHECK(cur - prev < kBaseGain * 0.2);        // 段の切り替わりで急に増えない
+        prev = cur;
+    }
+}
+
+TEST_CASE("glow_plan: 小さい画像では段数が大きさで止まる") {
+    const auto p = make_glow_plan(gs(5000.0, 2.0), {64, 16}, false);
+    CHECK(p.main.weights.size() == 4);  // 短い辺 16 → 16,8,4,2
+    CHECK(near(p.main.weights.back(), kBaseGain));
+}
+
+TEST_CASE("glow_plan: 不正な値でも落ちない") {
+    CHECK(make_glow_plan(gs(NAN, 2.0), {100, 100}, true).main.weights.empty());
+    CHECK(make_glow_plan(gs(-5.0, 2.0), {100, 100}, true).main.weights.empty());
+    CHECK(!make_glow_plan(gs(50.0, NAN), {100, 100}, true).main.weights.empty());
+    CHECK(make_glow_plan(gs(50.0, 2.0), {0, 0}, true).main.weights.empty());
+}
+
+// ---- S3 / S3.1 ----
+namespace {
+GlowSettings settings(double radius) {
+    GlowSettings s;
+    s.radius = radius;
+    return s;
+}
+bool is_multiple(int v, int a) { return a > 0 && v % a == 0; }
+}  // namespace
+
+TEST_CASE("glow_plan: 縦横比 1 は写すだけ (変換なし)、作業空間は 2^(段数-1) の倍数") {
+    auto s = settings(100.0);
+    s.angle_deg = 37.0;  // 均等なら角度は関係ない
+    const auto p = make_glow_plan(s, {301, 101}, true);  // キャンバス 701x501
+    CHECK(!p.main.warp.stretched);
+    const int align = 1 << (static_cast<int>(p.main.weights.size()) - 1);
+    CHECK(is_multiple(p.main.warp.work.width, align));
+    CHECK(is_multiple(p.main.warp.work.height, align));
+    CHECK(p.main.warp.work.width >= 701 && p.main.warp.work.width < 701 + align);
+    // キャンバスは整数の位置に置かれる (origin - キャンバス中心 が整数)
+    const double px = p.main.warp.origin[0] - 701 * 0.5, py = p.main.warp.origin[1] - 501 * 0.5;
+    CHECK(near(px, std::round(px)) && near(py, std::round(py)));
+    CHECK(p.main.warp.taps == 1);
+}
+
+TEST_CASE("glow_plan: 縦横比の効きは 0 / 2 で 1:8 まで") {
+    double kx = 0, ky = 0;
+    aspect_axes(1.0, kx, ky);
+    CHECK(near(kx, 1.0) && near(ky, 1.0));
+    aspect_axes(2.0, kx, ky);
+    CHECK(near(kx, 1.0) && near(ky, 0.125));
+    aspect_axes(0.0, kx, ky);
+    CHECK(near(kx, 0.125) && near(ky, 1.0));
+    aspect_axes(1.5, kx, ky);
+    CHECK(near(ky, std::exp2(-1.5)));
+}
+
+TEST_CASE("glow_plan: 縦横比 2 は横を 1/8 に縮めた作業空間、光の幅は半径の 1/8 残る") {
+    auto s = settings(100.0);
+    s.aspect = 2.0;
+    const auto p = make_glow_plan(s, {300, 100}, true);  // キャンバス 700x500
+    CHECK(p.main.warp.stretched);
+    const int align = 1 << (static_cast<int>(p.main.weights.size()) - 1);
+    CHECK(p.main.warp.work.width >= 88 && p.main.warp.work.width < 88 + std::max(align, 2));  // 700/8 = 87.5
+    CHECK(p.main.warp.work.height >= 500);
+    // 作業空間の半径 12.5 → σ 6.25 → 1.25 × 2^(L-1) = 6.25 → 3.32 段 → 4 段
+    CHECK(p.main.weights.size() == 4);
+    CHECK(p.main.warp.taps == 8);
+    CHECK(near(static_cast<double>(p.main.warp.step[0]) * p.main.warp.taps, 8.0, 1e-4));
+    CHECK(near(p.main.warp.origin[0], p.main.warp.work.width / 2));
+}
+
+TEST_CASE("glow_plan: 縦横比を少しずつ動かしても作業空間の格子がずれない (中心は画素の境目)") {
+    auto s = settings(100.0);
+    for (double a = 1.9; a <= 2.0; a += 0.002) {
+        s.aspect = a;
+        const auto p = make_glow_plan(s, {300, 100}, true);
+        CHECK(near(p.main.warp.origin[0], std::round(p.main.warp.origin[0])));
+        CHECK(near(p.main.warp.origin[1], std::round(p.main.warp.origin[1])));
+        CHECK(is_multiple(p.main.warp.work.width, 2) && is_multiple(p.main.warp.work.height, 2));
+    }
+}
+
+TEST_CASE("glow_plan: 角度 90 で縮める軸が縦になる") {
+    auto s = settings(100.0);
+    s.aspect = 2.0;
+    s.angle_deg = 90.0;
+    const auto p = make_glow_plan(s, {300, 100}, true);  // キャンバス 700x500
+    // 作業空間は回した向き: 作業空間の x = キャンバスの縦 (縮める)、y = キャンバスの横
+    CHECK(p.main.warp.work.width >= 63 && p.main.warp.work.width <= 70);  // 500/8 = 62.5
+    CHECK(p.main.warp.work.height >= 700);
+    CHECK(near(p.main.warp.step[0], 0.0, 1e-4));  // 読む方向はキャンバスの縦
+    CHECK(near(std::fabs(static_cast<double>(p.main.warp.step[1])) * p.main.warp.taps, 8.0, 1e-3));
+}
+
+TEST_CASE("glow_plan: A と B は逆行列") {
+    auto s = settings(80.0);
+    s.aspect = 1.6;
+    s.angle_deg = 30.0;
+    const auto p = make_glow_plan(s, {400, 300}, true);
+    const float* a = p.main.warp.a;
+    const float* b = p.main.warp.b;
+    CHECK(near(a[0] * b[0] + a[1] * b[2], 1.0, 1e-5));
+    CHECK(near(a[0] * b[1] + a[1] * b[3], 0.0, 1e-5));
+    CHECK(near(a[2] * b[0] + a[3] * b[2], 0.0, 1e-5));
+    CHECK(near(a[2] * b[1] + a[3] * b[3], 1.0, 1e-5));
+}
+
+TEST_CASE("glow_plan: ガウスは隣り合う 2 段で、光の総量は一定") {
+    auto s = settings(160.0);  // σ 80 = 1.25 × 64 → 6 段目ちょうど
+    s.mode = GlowMode::Gaussian;
+    auto p = make_glow_plan(s, {1920, 1080}, false);
+    CHECK(near(sum(p.main.weights), kGaussGain));
+    CHECK(near(p.main.weights.back(), kGaussGain));
+    s.radius = 226.0;  // 6.5 段目くらい
+    p = make_glow_plan(s, {1920, 1080}, false);
+    CHECK(p.main.weights.size() == 8);
+    CHECK(near(sum(p.main.weights), kGaussGain));
+    CHECK(p.main.weights[6] > 0.0f && p.main.weights[7] > 0.0f);
+    CHECK(p.main.weights[5] == 0.0f);
+}
+
+TEST_CASE("glow_plan: ダウンサンプリングは下の段を飛ばし、光の総量は変えない") {
+    auto s = settings(160.0);
+    const auto a = make_glow_plan(s, {1920, 1080}, false);
+    s.downsample = 2;
+    const auto b = make_glow_plan(s, {1920, 1080}, false);
+    CHECK(b.main.start_level == 2);
+    CHECK(b.main.weights[0] == 0.0f && b.main.weights[1] == 0.0f);
+    CHECK(near(sum(a.main.weights), sum(b.main.weights)));
+    s.downsample = 3;
+    s.radius = 2.0;  // 段が 1 つしかないときは飛ばせない
+    CHECK(make_glow_plan(s, {1920, 1080}, false).main.start_level == 0);
+}
+
+TEST_CASE("glow_plan: 画像を広げない設定では余白 0") {
+    auto s = settings(100.0);
+    s.expand = false;
+    const auto p = make_glow_plan(s, {300, 100}, true);
+    CHECK(p.margin == 0);
+    CHECK((p.canvas == Size{300, 100}));
+}
+
+TEST_CASE("glow_plan: 品質で段 0 のぼけ幅が変わる") {
+    CHECK(quality_params(Quality::Low).level_sigma0 < quality_params(Quality::Standard).level_sigma0);
+    CHECK(quality_params(Quality::High).level_sigma0 > quality_params(Quality::Standard).level_sigma0);
+    CHECK(quality_params(Quality::High).taps > quality_params(Quality::Standard).taps);
+}
+
+TEST_CASE("glow_plan: 筋は無効なら空、有効なら細長い作業空間") {
+    auto s = settings(100.0);
+    CHECK(make_glow_plan(s, {300, 100}, true).streak.empty());
+    s.streak.enabled = true;
+    s.streak.length = 3.0;
+    s.streak.thickness = 0.0;  // 1:128
+    const auto p = make_glow_plan(s, {300, 100}, true);
+    CHECK(!p.streak.empty());
+    CHECK(p.streak.warp.stretched);
+    CHECK(p.streak.warp.taps == kMaxWarpTaps);
+    CHECK(p.margin == 600);  // 長さ 300 × 2
+    CHECK(p.streak.warp.work.width < p.canvas.width / 64);
+    s.streak.thickness = 1.0;  // 1:2
+    CHECK(make_glow_plan(s, {300, 100}, true).streak.warp.taps == 2);
+}
