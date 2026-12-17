@@ -49,7 +49,10 @@ struct Model {
     }
 };
 // 半径 r のときに借りる大きさ (r ごとに違う 4 枚)
-std::vector<std::size_t> set_for(int r) { return {1000u + r * 4u, 1001u + r * 4u, 1002u + r * 4u, 1003u + r * 4u}; }
+std::vector<std::size_t> set_for(int r) {
+    const std::size_t u = static_cast<std::size_t>(r) * 4u;
+    return {1000u + u, 1001u + u, 1002u + u, 1003u + u};
+}
 std::size_t set_bytes(int r) {
     std::size_t s = 0;
     for (auto b : set_for(r)) s += b;
