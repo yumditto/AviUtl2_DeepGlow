@@ -102,3 +102,62 @@ TEST_CASE("dispatch_count: 切り上げ") {
     CHECK(dispatch_count(0, 8) == 0);
     CHECK(dispatch_count(1, 8) == 1);
 }
+
+// S16: 光の元が 0 でない範囲。cs_down・blur_tex が読む画素を 1 次元で数え直し、範囲がそれを必ず含むか確かめる
+namespace {
+// 1 次元の「0 でない画素」の印を cs_down で 1 段縮める (13 タップ: 2k + 1 + o + d, d = -2..2 を線形補間で読む)
+std::vector<bool> down_mark(const std::vector<bool>& src, int o, int dst) {
+    std::vector<bool> out(static_cast<std::size_t>(dst), false);
+    const int n = static_cast<int>(src.size());
+    for (int k = 0; k < dst; ++k) {
+        for (int d = -2; d <= 2; ++d) {
+            const double x = 2.0 * k + 1.0 + o + d - 0.5;  // 画素中心 = 番号 + 0.5
+            const int t0 = static_cast<int>(std::floor(x));
+            for (int t = t0; t <= t0 + 1; ++t)
+                if (t >= 0 && t < n && src[static_cast<std::size_t>(t)]) out[static_cast<std::size_t>(k)] = true;
+        }
+    }
+    return out;
+}
+bool inside(const std::vector<bool>& m, int a, int b) {
+    for (int i = 0; i < static_cast<int>(m.size()); ++i)
+        if (m[static_cast<std::size_t>(i)] && (i < a || i >= b)) return false;
+    return true;
+}
+}  // namespace
+
+TEST_CASE("level_rects: 縮めた段で 0 でない画素は必ず範囲の中") {
+    unsigned seed = 12345;
+    auto rnd = [&](int n) {
+        seed = seed * 1103515245u + 12345u;
+        return static_cast<int>((seed >> 8) % static_cast<unsigned>(n));
+    };
+    for (int trial = 0; trial < 400; ++trial) {
+        const Size work{1 + rnd(900), 1 + rnd(700)};
+        const Pyramid p = make_pyramid(work, work.width * 0.5 + rnd(3) * 0.25, work.height * 0.5 + rnd(3) * 0.25, 1 + rnd(10));
+        const int x0 = rnd(work.width), x1 = x0 + 1 + rnd(work.width - x0);
+        const int y0 = rnd(work.height), y1 = y0 + 1 + rnd(work.height - y0);
+        const auto rects = level_rects(p, {x0, y0, x1, y1});
+        CHECK(rects.size() == p.size.size());
+        std::vector<bool> mx(static_cast<std::size_t>(work.width)), my(static_cast<std::size_t>(work.height));
+        for (int i = x0; i < x1; ++i) mx[static_cast<std::size_t>(i)] = true;
+        for (int i = y0; i < y1; ++i) my[static_cast<std::size_t>(i)] = true;
+        for (std::size_t l = 0; l < p.size.size(); ++l) {
+            if (l > 0) {
+                mx = down_mark(mx, p.ox[l], p.size[l].width);
+                my = down_mark(my, p.oy[l], p.size[l].height);
+            }
+            CHECK(inside(mx, rects[l].x0, rects[l].x1));
+            CHECK(inside(my, rects[l].y0, rects[l].y1));
+            CHECK(rects[l].x1 <= p.size[l].width);
+            CHECK(rects[l].y1 <= p.size[l].height);
+        }
+    }
+}
+
+TEST_CASE("expand_rect / down_rect: 空・端") {
+    CHECK(expand_rect(PixelRect{}, 5, Size{10, 10}).empty());
+    CHECK((expand_rect(PixelRect{2, 3, 4, 5}, 3, Size{6, 6}) == PixelRect{0, 0, 6, 6}));
+    CHECK(down_rect(PixelRect{}, 0, 0, Size{10, 10}).empty());
+    CHECK((full_rect(Size{7, 3}) == PixelRect{0, 0, 7, 3}));
+}

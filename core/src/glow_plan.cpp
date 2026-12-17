@@ -48,6 +48,38 @@ BlurKernel blur_kernel(double sigma, int taps) {
     return k;
 }
 
+PixelRect warp_rect(PixelRect r, const Warp& w, Size canvas, Size level0) {
+    if (r.empty()) return {};
+    const double taps = std::max(w.taps, 1);
+    const double hx = std::abs(static_cast<double>(w.step[0])) * (taps - 1.0) * 0.5 + 2.0;
+    const double hy = std::abs(static_cast<double>(w.step[1])) * (taps - 1.0) * 0.5 + 2.0;
+    const double cx = canvas.width * 0.5, cy = canvas.height * 0.5;
+    double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
+    for (int k = 0; k < 4; ++k) {
+        const double x = ((k & 1) ? r.x1 + hx : r.x0 - hx) - cx;
+        const double y = ((k & 2) ? r.y1 + hy : r.y0 - hy) - cy;
+        // 作業空間の画素 i の中心 i + 0.5 = A (x - キャンバス中心) + origin
+        const double u[2] = {w.a[0] * x + w.a[1] * y + w.origin[0] - 0.5, w.a[2] * x + w.a[3] * y + w.origin[1] - 0.5};
+        for (int j = 0; j < 2; ++j) {
+            if (!std::isfinite(u[j])) return full_rect(level0);
+            lo[j] = std::min(lo[j], u[j]);
+            hi[j] = std::max(hi[j], u[j]);
+        }
+    }
+    const double lim = 1e8;  // int に入る範囲で
+    auto fl = [&](double v) { return static_cast<int>(std::clamp(std::floor(v), -lim, lim)); };
+    auto ce = [&](double v) { return static_cast<int>(std::clamp(std::ceil(v), -lim, lim)); };
+    return expand_rect(PixelRect{fl(lo[0]) - 1, fl(lo[1]) - 1, ce(hi[0]) + 2, ce(hi[1]) + 2}, 0, level0);
+}
+
+int write_guard(const BlurKernel& k) { return std::max(7, 2 * blur_reach(k)) + 2; }
+
+int blur_reach(const BlurKernel& k) {
+    const int pairs = static_cast<int>(k.bk1[1]);
+    const double far = pairs >= 2 ? std::max(std::abs(k.bk0[3]), std::abs(k.bk0[1])) : (pairs >= 1 ? std::abs(k.bk0[1]) : 0.0);
+    return static_cast<int>(std::ceil(far)) + 2;
+}
+
 double shine_reach(Size src, const ShineSettings& s) {
     if (!s.enabled || src.width <= 0 || src.height <= 0) return 0.0;
     const double len = std::clamp(std::isfinite(s.length) ? s.length : 0.0, 0.0, 0.95);

@@ -121,7 +121,20 @@ cbuffer GlowParams : register(b0) {
     float4 fuse_a;
     float4 fuse_b;
     float4 fuse_w;
+    // S16: 光の元がちょうど 0 になる所を読まない。(x0, y0, x1, y1) [書く側の px] の外では、
+    // cs_prefilter・cs_down は 0 を書き、cs_upcombine・cs_composite (段 0 を作るとき) はその段のぼかしを 0 とする。
+    // 外では読んでも 0 しか無い範囲を C++ (core の level_rects) で求めて渡すので、結果は読んだときと同じ。既定は全体
+    float4 act;
+    // S16: cs_prefilter はこの範囲 [キャンバスの px] の外を書かない。cs_composite はこの外の元画像 (base) を 0 とする。
+    // 光の元を他の処理 (光芒・光条・筋) が読まず、外が全部 0 のときだけ C++ が狭める。既定は全体
+    float4 wr;
 };
+
+bool in_rect(uint2 id, float4 r) {
+    float2 p = float2(id);
+    return all(p >= r.xy) && all(p < r.zw);
+}
+bool in_act(uint2 id) { return in_rect(id, act); }
 
 // キャンバスの画素中心 → 層の作業空間の uv
 float2 layer_uv(float2 xy, float4 m, float4 c, float4 sz) {
@@ -267,6 +280,13 @@ float3 threshold_contrib(float3 straight, int mode) {
 void cs_prefilter(uint3 id : SV_DispatchThreadID) {
     int2 q = int2(id.xy);
     if (any(q >= dst_size)) return;
+    if (!in_rect(id.xy, wr)) return;  // 誰も読まない所 (S16)
+    if (!in_act(id.xy)) {
+        // 元画像の外で、輪郭・画像ベースグローも届かない所 (S16): 元画像も光の元も 0
+        out0[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        out1[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     int2 p = q - offset;
     float4 c = float4(0.0, 0.0, 0.0, 0.0);
     if (all(p >= 0) && all(p < src_size)) c = tex0.Load(int3(p, 0));
@@ -330,6 +350,10 @@ void cs_prefilter(uint3 id : SV_DispatchThreadID) {
 [numthreads(8, 8, 1)]
 void cs_down(uint3 id : SV_DispatchThreadID) {
     if (any(int2(id.xy) >= dst_size)) return;
+    if (!in_act(id.xy)) {
+        out0[id.xy] = float4(0.0, 0.0, 0.0, 0.0);  // 読む所が全部 0 (S16)
+        return;
+    }
     // 書く側の画素 k は読む側の画素 2k + o, 2k + 1 + o にちょうど対応 (その境目が中心)。o = p1.xy (段は中心に揃えてある)
     float2 uv = (float2(id.xy) * 2.0 + 1.0 + p1.xy) / float2(src_size);
     float2 t = 1.0 / float2(src_size);
@@ -361,6 +385,10 @@ void cs_down(uint3 id : SV_DispatchThreadID) {
 [numthreads(8, 8, 1)]
 void cs_warp(uint3 id : SV_DispatchThreadID) {
     if (any(int2(id.xy) >= dst_size)) return;
+    if (!in_act(id.xy)) {
+        out0[id.xy] = float4(0.0, 0.0, 0.0, 0.0);  // 読む線が全部、光の元が 0 の所 (S16)
+        return;
+    }
     // 作業空間の画素中心 → キャンバスの位置 (px)
     float2 u = float2(id.xy) + 0.5 - l0_c.zw;
     float2 x = float2(l0_m.x * u.x + l0_m.y * u.y, l0_m.z * u.x + l0_m.w * u.y) + l0_c.xy;
@@ -412,8 +440,9 @@ float3 up_tent(Texture2D<float4> tx, float2 uv, float2 size) {
 [numthreads(8, 8, 1)]
 void cs_upcombine(uint3 id : SV_DispatchThreadID) {
     if (any(int2(id.xy) >= dst_size)) return;
-    float3 lv;
-    if ((flags & 4) != 0) {
+    float3 lv = float3(0.0, 0.0, 0.0);  // この段のぼかし。読む所が全部 0 なら 0 (S16)
+    if (!in_act(id.xy)) {
+    } else if ((flags & 4) != 0) {
         // 色収差 (ずらし): R を -ずれ、B を +ずれ の位置から読む → R が外へ、B が内へずれて見える。
         // 放射状はキャンバス中心からの距離に比例
         float2 uv = (float2(id.xy) + 0.5) / float2(dst_size);
@@ -537,7 +566,7 @@ float3 ray_line(Texture2D<float4> t, int i, float2 xy) {
 [numthreads(8, 8, 1)]
 void cs_composite(uint3 id : SV_DispatchThreadID) {
     if (any(int2(id.xy) >= dst_size)) return;
-    float4 base = tex0.Load(int3(id.xy, 0));
+    float4 base = in_rect(id.xy, wr) ? tex0.Load(int3(id.xy, 0)) : float4(0.0, 0.0, 0.0, 0.0);  // 外は書いていない (= 0)。S16
     float4 o;
     if ((flags & (1 << 17)) != 0) {
         // 表示 = グローの入力: しきい値・マスクをかけた光の元 (キャンバスの段 0、リニア) を見る
@@ -554,7 +583,8 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
     if ((flags & (1 << 10)) != 0) {
         // 段 0 をここで作る (S14): cs_upcombine の段 0 と同じ計算。段 0 の画素 = キャンバスの画素 (左上に揃えて置いてある)
         float2 xy = float2(id.xy) + 0.5;
-        glow = blur_tex(tex13, xy / fuse_a.xy, fuse_a.xy) * fuse_w.rgb;
+        float3 b0 = in_act(id.xy) ? blur_tex(tex13, xy / fuse_a.xy, fuse_a.xy) : float3(0.0, 0.0, 0.0);  // S16
+        glow = b0 * fuse_w.rgb;
         float2 uv1 = (xy * 0.5 + fuse_a.zw) / fuse_b.xy;
         glow += (fuse_b.z > 0.5) ? up_tent(tex1, uv1, fuse_b.xy) : tex1.SampleLevel(lin_border, uv1, 0).rgb;
     } else if ((flags & 4) != 0) glow = tex1.SampleLevel(point_border, uv, 0).rgb;

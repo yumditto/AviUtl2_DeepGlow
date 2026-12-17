@@ -88,6 +88,38 @@ void level_uv_map(const Pyramid& p, int level, float s[4]) {
     s[3] = static_cast<float>((p.cy[l] - p.cy[0] * k) / h);
 }
 
+PixelRect full_rect(Size s) { return {0, 0, std::max(s.width, 0), std::max(s.height, 0)}; }
+
+PixelRect expand_rect(PixelRect r, int bx, int by, Size bounds) {
+    if (r.empty()) return {};
+    PixelRect o{std::max(r.x0 - bx, 0), std::max(r.y0 - by, 0), std::min(r.x1 + bx, bounds.width), std::min(r.y1 + by, bounds.height)};
+    return o.empty() ? PixelRect{} : o;
+}
+
+PixelRect expand_rect(PixelRect r, int by, Size bounds) { return expand_rect(r, by, by, bounds); }
+
+namespace {
+// floor(a / 2) と ceil(a / 2) (負の数でも)
+int floor_half(int a) { return a >= 0 ? a / 2 : -((-a + 1) / 2); }
+int ceil_half(int a) { return -floor_half(-a); }
+}  // namespace
+
+PixelRect down_rect(PixelRect r, int ox, int oy, Size dst) {
+    if (r.empty()) return {};
+    // 段 i の画素 k が段 i-1 の [2k + o - 2, 2k + o + 3] を読み、そこが [a, b) と重なる k: (a - o - 3) / 2 <= k <= (b + 1 - o) / 2
+    PixelRect o{ceil_half(r.x0 - ox - 3) - 1, ceil_half(r.y0 - oy - 3) - 1, floor_half(r.x1 + 1 - ox) + 2,
+                floor_half(r.y1 + 1 - oy) + 2};
+    return expand_rect(o, 0, dst);
+}
+
+std::vector<PixelRect> level_rects(const Pyramid& p, PixelRect r0) {
+    std::vector<PixelRect> out;
+    if (p.size.empty()) return out;
+    out.push_back(expand_rect(r0, 0, p.size[0]));
+    for (std::size_t i = 1; i < p.size.size(); ++i) out.push_back(down_rect(out.back(), p.ox[i], p.oy[i], p.size[i]));
+    return out;
+}
+
 int dispatch_count(int n, int group) {
     if (n <= 0 || group <= 0) return 0;
     return (n + group - 1) / group;

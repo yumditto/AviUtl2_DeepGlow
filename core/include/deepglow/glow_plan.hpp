@@ -43,6 +43,11 @@ struct BlurKernel {
     float bk1[4] = {0, 0, 0, 0};
 };
 BlurKernel blur_kernel(double sigma, int taps);
+// blur_tex (シェーダ) が書く画素から何 px 離れた画素まで読むか (組の位置 + 線形補間の 1 + 余裕 1)。S16
+int blur_reach(const BlurKernel& k);
+// 光の元 (キャンバスの段 0) を、0 でない範囲から何 px 外まで書いておけばよいか (S16)。
+// 段 1 の縮小は範囲 + 7px まで、段 0 のぼかし (範囲を blur_reach 広げた所で、さらに blur_reach 先) まで読む
+int write_guard(const BlurKernel& k);
 
 // 光の強さの基準 (露出 0 のとき)。見た目で決めた値 (tools/simulate_glow.py)
 inline constexpr double kBaseGain = 0.25;    // 指数: 1 段あたり
@@ -128,6 +133,11 @@ struct Warp {
     int taps = 1;                 // 作業空間の 1 画素あたり、キャンバスの段 0 を読む回数
     float step[2] = {0, 0};       // 読む間隔 (キャンバスの px)
 };
+
+// S16: 段 0 を cs_warp で作る層で、キャンバスの範囲 r (この外は光の元が 0) から、作業空間の段 0 で
+// 0 でないかもしれない範囲。cs_warp は作業空間の画素から B でキャンバスへ写し、step 間隔で taps 回読むので、
+// r を読む線の長さの半分 + 2px 広げ、A で作業空間へ写した 4 隅を囲む (+ 余裕)
+PixelRect warp_rect(PixelRect r, const Warp& w, Size canvas, Size level0);
 
 // 光の層 1 つ分
 struct GlowLayer {

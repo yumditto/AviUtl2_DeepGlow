@@ -3,6 +3,7 @@
   python3 -I tools/emu_compare/pixels.py random 1 200   # ランダムな組み合わせ (種 1、200 通り)
   python3 -I tools/emu_compare/pixels.py host 1 100     # 別のレイヤー・画像ファイルを使う場面
   python3 -I tools/emu_compare/pixels.py items          # 設定を 1 つずつ
+  python3 -I tools/emu_compare/pixels.py objects 1 100  # オブジェクトの余白・輪郭・画像ベースグロー・色収差を重点的に
 
 出力は R16G16B16A16_FLOAT。1 つでも違う画素があれば、その場面と最大の差・違う画素の数を出す。
 PIXELS_PNG=dir を付けると、違った場面の 2 枚と差 (10 倍) を PNG で残す
@@ -46,6 +47,23 @@ if mode == 'items':
             for v in values(k):
                 s = dict(ctx); s[k] = v
                 cases.append((f'{ctx_name} {k}={v}', s, {'w': 200, 'h': 120}))
+elif mode == 'objects':
+    # オブジェクト (余白あり) で、余白の扱いに関わる設定を重点的に (S16 の確かめ)
+    layers = {1: (300, 200), 2: (160, 90)}
+    P.a.host_layers = layers; P.b.host_layers = layers
+    for n in range(count):
+        s = {}
+        s['半径'] = rng.choice([3.0, 10.0, 40.0, 120.0, 300.0])
+        s['光の元'] = rng.choice([0, 0, -1, 1, 2]); s['光の元::混ぜ方'] = rng.choice([1, 2, 3])
+        s['光の元::輪郭の太さ'] = rng.choice([0.5, 3.0, 12.5, 50.0]); s['光の元::輪郭の位置'] = rng.choice([0, 1, 2])
+        s['光の元::画像'] = rng.choice(['', 'x.jpg']); s['光の元::レイヤーの指定'] = rng.choice([0, 1])
+        s['光の元::レイヤー'] = float(rng.choice([1, 2]))
+        s['色収差'] = rng.choice([0, 1, 2]); s['色収差のずれ'] = rng.choice([1.0, 20.0, 200.0])
+        for k in rng.sample(keys, rng.randint(0, 8)):
+            if k not in s: s[k] = rng.choice(values(k))
+        s['半径'] = min(float(s['半径']), 300.0)
+        w = rng.choice([1, 7, 64, 97, 200]); h = rng.choice([1, 5, 51, 64, 120])
+        cases.append((f'obj{n}', s, {'w': w, 'h': h, 'is_filter': False, 'time': rng.uniform(0, 30), 'index': rng.randint(0, 3)}))
 elif mode in ('random', 'host'):
     if mode == 'host':
         layers = {1: (300, 200), 2: (160, 90), 4: (123, 157)}

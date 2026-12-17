@@ -46,8 +46,10 @@ struct GlowConstants {
     float shine_a[4], shine_b[4], shine_c[4], shine_d[4], shine_color[4];  // S13
     float edge_p[4];
     float fuse_a[4], fuse_b[4], fuse_w[4];             // S14
+    float act[4] = {-1e30f, -1e30f, 1e30f, 1e30f};     // S16: 光の元が 0 でないかもしれない範囲 (既定は全体)
+    float wr[4] = {-1e30f, -1e30f, 1e30f, 1e30f};      // S16: 前処理が書く範囲 (外は誰も読まない。既定は全体)
 };
-static_assert(sizeof(GlowConstants) == 960);
+static_assert(sizeof(GlowConstants) == 992);
 static_assert(offsetof(GlowConstants, rays_color) == 256);
 static_assert(offsetof(GlowConstants, cs_p) == 304);
 static_assert(offsetof(GlowConstants, ray_m) == 528);
@@ -85,6 +87,14 @@ void set_size(int out[2], int w, int h) {
 void set_size(int out[2], const PoolTexture* t) { set_size(out, t->width, t->height); }
 
 void set4(float out[4], const float in[4]) { std::copy(in, in + 4, out); }
+
+// S16: 光の元が 0 でないかもしれない範囲をシェーダの act に
+void set_act(float out[4], const PixelRect& r) {
+    out[0] = static_cast<float>(r.x0);
+    out[1] = static_cast<float>(r.y0);
+    out[2] = static_cast<float>(r.x1);
+    out[3] = static_cast<float>(r.y1);
+}
 
 // 層の変換を定数に入れる。m は cs_warp なら B、合成なら A。sz は cs_warp の (1/作業空間, 1/キャンバス)
 void set_layer(float m[4], float c[4], float sz[4], const Warp& w, const float mat[4], Size canvas) {
@@ -161,6 +171,8 @@ struct Pipeline::LayerRun {
     bool level0_from_canvas = false;  // 変換なしならキャンバスの段 0 を段 0 にする (丸いグローだけのとき)
     PoolTexture** wide = nullptr;  // 広い光 (外側の段だけを足し上げた途中の結果)
     int* wide_level = nullptr;
+    // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲 (null なら分からない = 全体)
+    const PixelRect* src_rect = nullptr;
 };
 
 Pipeline& pipeline() {
@@ -232,8 +244,17 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
     const int top = std::clamp(std::max(start, run.stop_level), 0, n - 1);
     std::vector<PoolTexture*> lv(static_cast<size_t>(n), nullptr);
 
+    // S16: 段ごとの「光の元が 0 でないかもしれない範囲」。段 0 がキャンバスの段 0 そのものならその範囲から、
+    // 作業空間へ写すなら写した先の範囲から求める
+    const bool from_canvas = run.level0_from_canvas && !layer.warp.stretched;
+    std::vector<PixelRect> rects;
+    if (run.src_rect)
+        rects = level_rects(pyr, from_canvas ? *run.src_rect : warp_rect(*run.src_rect, layer.warp, run.canvas, pyr.size[0]));
+    const bool use_rects = static_cast<int>(rects.size()) == n;
+    const int reach = blur_reach(run.kernel);
+
     // 段 0: 丸いグローだけで変換なしなら、キャンバスの段 0 をそのまま使う。それ以外は作業空間へ写す (1.4.0 と同じ)
-    if (run.level0_from_canvas && !layer.warp.stretched) {
+    if (from_canvas) {
         if (pyr.size[0].width != run.canvas0->width || pyr.size[0].height != run.canvas0->height)
             return error = L"段 0 の大きさがキャンバスと合わない", nullptr;
         lv[0] = run.canvas0;
@@ -258,6 +279,7 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
             p.c.flags |= 32;
             set_twinkle(p.c, *run.twinkle, run.tw_common);
         }
+        if (use_rects) set_act(p.c.act, rects[0]);  // 範囲の外は読む線が全部 0 の所
         p.width = lv[0]->width;
         p.height = lv[0]->height;
         dispatch(ctx, p);
@@ -277,6 +299,7 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         set_size(p.c.src_size, from);
         set_size(p.c.dst_size, lv[ui]);
         p.c.flags = down_flags;
+        if (use_rects) set_act(p.c.act, rects[ui]);
         p.c.p1[0] = static_cast<float>(pyr.ox[ui]);
         p.c.p1[1] = static_cast<float>(pyr.oy[ui]);
         p.width = lv[ui]->width;
@@ -332,6 +355,20 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
             }
         }
         for (int c = 0; c < 3; ++c) p.c.p0[c] = layer.weights_rgb[ui][static_cast<size_t>(c)];
+        if (use_rects) {
+            // ぼかしが読む所 (色収差のずれも含めて) が全部範囲の外なら、この段のぼかしは 0
+            int bx = reach, by = reach;
+            if ((p.c.flags & 4) != 0) {
+                const double sx = run.ca.parallel ? std::abs(p.c.p1[0]) : std::abs(p.c.p1[2]);
+                const double sy = run.ca.parallel ? std::abs(p.c.p1[1]) : std::abs(p.c.p1[2]);
+                double tx = sx * a->width, ty = sy * a->height;
+                if (!(tx < 1e6)) tx = 1e6;  // NaN も
+                if (!(ty < 1e6)) ty = 1e6;
+                bx += static_cast<int>(std::ceil(tx)) + 1;
+                by += static_cast<int>(std::ceil(ty)) + 1;
+            }
+            set_act(p.c.act, expand_rect(rects[ui], bx, by, pyr.size[ui]));
+        }
         p.width = a->width;
         p.height = a->height;
         dispatch(ctx, p);
@@ -405,6 +442,29 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         if (!canvas0_) return false;
     }
 
+    // S16: 光の元 (キャンバスの段 0) が 0 でないかもしれない範囲 = 元画像を置いた所 (+ 輪郭の太さ)。
+    // 画像ベースグローの置き換え・加算は元画像の外にも光の元を作るので全体
+    PixelRect src_rect = full_rect(c0);
+    if (!(ibg_srv && (params.ibg_mode == 1 || params.ibg_mode == 3))) {
+        int e = 1;
+        if (params.edge) {
+            const float w = std::isfinite(params.edge_width) ? std::clamp(params.edge_width, 0.5f, 1e4f) : 1e4f;
+            e = static_cast<int>(std::ceil(w)) + 2;
+        }
+        src_rect = expand_rect(PixelRect{plan.margin, plan.margin, plan.margin + sw, plan.margin + sh}, e, c0);
+    }
+    // 丸いグローの段 0 = キャンバスの段 0 そのもの (写す処理を省く)。縦横比・角度なしで大きさが同じとき。
+    // 丸いグローだけのときは上で大きさを合わせてある。光条・筋があるときはキャンバスが偶数の大きさのとき (S16)
+    const bool share0 = any_light && !plan.main.empty() && !plan.main.warp.stretched && plan.main.pyramid.size[0] == c0;
+    const bool shared_rects = share0;
+    src_rect_ = src_rect;
+    fuse_act_ = shared_rects ? expand_rect(src_rect, blur_reach(plan.kernel), c0) : full_rect(Size{1 << 20, 1 << 20});
+    // 前処理が書く範囲: 光の元を読むのが丸いグローだけ (光芒なし) なら、元画像の周り (+ 読む所の余裕) だけを書く。
+    // 丸いグローが光の元を読むのは、段 1 の縮小と段 0 のぼかしだけ (どこまで読むかは write_guard)
+    // (光条・筋・光芒・グローの入力の表示は光の元のどこでも読むので、そのときは全体を書く)
+    write_rect_ = (shared_rects && plan.main_only && !params.shine) ? expand_rect(src_rect, write_guard(plan.kernel), c0)
+                                                                    : full_rect(Size{1 << 20, 1 << 20});
+
     ComPtr<ID3D11DeviceContext> ctx;
     device_->GetImmediateContext(&ctx);
     if (params.measure) timer_.begin_frame(ctx.Get());
@@ -445,6 +505,8 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         }
         if (params.pmask.on_source) set_pmask(pre.c, flags, params.pmask);
         pre.c.flags = flags;
+        set_act(pre.c.act, src_rect);
+        set_act(pre.c.wr, write_rect_);
         set_color_space(pre.c, cs_);
         pre.width = c0.width;
         pre.height = c0.height;
@@ -459,10 +521,11 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         run.cs = cs_;
         run.tw_common = params.twinkle;
         run.ca = params.ca;  // 色収差 (ずらし) は筋・光条にもかける
+        run.src_rect = &src_rect_;
         if (any_light && !plan.main.empty()) {
             LayerRun m = run;
             m.stop_level = plan.fuse_level0 ? 1 : 0;
-            m.level0_from_canvas = plan.main_only;
+            m.level0_from_canvas = share0;
             m.wide = &wide_;
             m.wide_level = &wide_level_;
             glow_ = run_layer(ctx.Get(), plan.main, m, error);
@@ -568,6 +631,7 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
         GlowConstants& c = p.c;
         p.cs = cs_composite_.Get();
         p.srv[0] = base_->srv.Get();
+        set_act(c.wr, write_rect_);  // S16: 前処理が書いていない所の元画像は 0
         p.srv[1] = glow_ ? glow_->srv.Get() : nullptr;  // 光なしなら null (読むと 0)
         p.uav[0] = dst_uav.Get();
         set_size(c.src_size, base_);
@@ -613,6 +677,7 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
                 for (int i = 0; i < 3; ++i) c.fuse_w[i] = plan.main.weights_rgb[0][static_cast<size_t>(i)];
                 set4(c.bk0, plan.kernel.bk0);
                 set4(c.bk1, plan.kernel.bk1);
+                set_act(c.act, fuse_act_);  // S16: 段 0 の光の元が 0 の所はぼかしを読まない
             } else if (glow_level_ > 0) {
                 // 縮めた段から: 補間なし (ブロック) か、3 次 B スプラインでなめらかに (S11)
                 flags |= params.blocky ? 4 : (1 << 13);

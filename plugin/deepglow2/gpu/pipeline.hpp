@@ -163,6 +163,9 @@ private:
     PoolTexture* canvas0_ = nullptr; // キャンバスの段 0 (光の元。計算のリニア)
     PoolTexture* glow_ = nullptr;    // 丸いグロー (top 段。段 0 を合成で作るときは段 1 の足し上げ)
     int glow_level_ = 0;             // glow_ の段
+    PixelRect src_rect_;                  // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲
+    PixelRect fuse_act_;                  // S16: 合成で段 0 を作るときに、段 0 のぼかしを読む範囲
+    PixelRect write_rect_;                // S16: 前処理が書く範囲 (外は誰も読まない)
     PoolTexture* streak_ = nullptr;  // 筋
     PoolTexture* wide_ = nullptr;    // 広い光 (外側の段だけを足し上げたもの)。レンズダートで使う
     int wide_level_ = 0;

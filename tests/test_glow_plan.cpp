@@ -337,3 +337,83 @@ TEST_CASE("glow_plan: 筋は無効なら空、有効なら細長い作業空間"
     s.streak.thickness = 1.0;  // 1:2
     CHECK(make_glow_plan(s, {300, 100}, true).streak.warp.taps == 2);
 }
+
+TEST_CASE("blur_reach: blur_tex が読む画素の範囲を含む (S16)") {
+    for (int taps = 0; taps <= 4; ++taps) {
+        for (double sigma : {0.3, 0.8, 1.0, 1.7, 3.0}) {
+            const BlurKernel k = blur_kernel(sigma, taps);
+            const int r = blur_reach(k);
+            const int pairs = static_cast<int>(k.bk1[1]);
+            const float off[5] = {-k.bk0[3], -k.bk0[1], 0.0f, k.bk0[1], k.bk0[3]};
+            for (int i = 0; i < 5; ++i) {
+                if (std::abs(i - 2) > pairs) continue;
+                // 書く画素 0 の中心 0.5 + off を線形補間で読む → 画素 floor(off) と floor(off) + 1
+                const int t0 = static_cast<int>(std::floor(0.5 + off[i] - 0.5));
+                CHECK(t0 >= -r);
+                CHECK(t0 + 1 <= r);
+            }
+        }
+    }
+}
+
+TEST_CASE("write_guard: 段 1 の縮小と段 0 のぼかし 2 回分を含む (S16)") {
+    for (int taps = 0; taps <= 4; ++taps) {
+        const BlurKernel k = blur_kernel(1.7, taps);
+        CHECK(write_guard(k) >= 7);
+        CHECK(write_guard(k) >= 2 * blur_reach(k));
+    }
+}
+
+TEST_CASE("warp_rect: 読む線が光の元の範囲に触れる作業空間の画素は必ず範囲の中 (S16)") {
+    unsigned seed = 777;
+    auto rnd = [&]() {
+        seed = seed * 1103515245u + 12345u;
+        return static_cast<double>((seed >> 8) & 0xffff) / 65535.0;
+    };
+    for (int trial = 0; trial < 200; ++trial) {
+        const Size canvas{40 + static_cast<int>(rnd() * 200), 30 + static_cast<int>(rnd() * 200)};
+        const double th = rnd() * 6.283, sx = 0.05 + rnd() * 2.0, sy = 0.5 + rnd() * 2.0;
+        Warp w;
+        w.stretched = true;
+        // A = 拡大 (sx, sy) × 回転 (-th)、B = A^-1
+        const double c = std::cos(th), s = std::sin(th);
+        const double a[4] = {sx * c, sx * s, -sy * s, sy * c};
+        const double det = a[0] * a[3] - a[1] * a[2];
+        for (int i = 0; i < 4; ++i) w.a[i] = static_cast<float>(a[i]);
+        w.b[0] = static_cast<float>(a[3] / det);
+        w.b[1] = static_cast<float>(-a[1] / det);
+        w.b[2] = static_cast<float>(-a[2] / det);
+        w.b[3] = static_cast<float>(a[0] / det);
+        w.taps = 1 + static_cast<int>(rnd() * 16);
+        w.step[0] = static_cast<float>((rnd() - 0.5) * 3.0);
+        w.step[1] = static_cast<float>((rnd() - 0.5) * 3.0);
+        const Size work{20 + static_cast<int>(rnd() * 300), 20 + static_cast<int>(rnd() * 300)};
+        w.work = work;
+        w.origin[0] = static_cast<float>(work.width * 0.5);
+        w.origin[1] = static_cast<float>(work.height * 0.5);
+        const int x0 = static_cast<int>(rnd() * canvas.width), y0 = static_cast<int>(rnd() * canvas.height);
+        const PixelRect r{x0, y0, x0 + 1 + static_cast<int>(rnd() * 20), y0 + 1 + static_cast<int>(rnd() * 20)};
+        const PixelRect wr = warp_rect(r, w, canvas, work);
+        for (int j = 0; j < work.height; ++j) {
+            for (int i = 0; i < work.width; ++i) {
+                // cs_warp と同じ: 作業空間の画素中心 → キャンバスの位置、線上を taps 回、線形補間で読む
+                const double u0 = i + 0.5 - w.origin[0], u1 = j + 0.5 - w.origin[1];
+                const double x = w.b[0] * u0 + w.b[1] * u1 + canvas.width * 0.5;
+                const double y = w.b[2] * u0 + w.b[3] * u1 + canvas.height * 0.5;
+                bool touch = false;
+                for (int n = 0; n < w.taps && !touch; ++n) {
+                    const double t = n - (w.taps - 1) * 0.5;
+                    const double px = x + w.step[0] * t - 0.5, py = y + w.step[1] * t - 0.5;
+                    const int tx = static_cast<int>(std::floor(px)), ty = static_cast<int>(std::floor(py));
+                    touch = tx + 1 >= r.x0 && tx < r.x1 && ty + 1 >= r.y0 && ty < r.y1;
+                }
+                if (touch) {
+                    CHECK(i >= wr.x0);
+                    CHECK(i < wr.x1);
+                    CHECK(j >= wr.y0);
+                    CHECK(j < wr.y1);
+                }
+            }
+        }
+    }
+}

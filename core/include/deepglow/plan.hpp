@@ -51,6 +51,23 @@ Pyramid make_pyramid(Size work, double center_x, double center_y, int levels);
 // 段 0 の px → 段 level の uv の変換 (uv = px × s[0..1] + s[2..3])。シェーダの l0_s / ray_s と同じ形
 void level_uv_map(const Pyramid& p, int level, float s[4]);
 
+// 光の元が 0 でないかもしれない範囲 (S16)。x0 <= x < x1, y0 <= y < y1 (その段の px)。この外は光の元がちょうど 0 なので、
+// シェーダは読まずに 0 として扱う (読んでも 0 になる所を飛ばすだけなので、結果は同じ)
+struct PixelRect {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool empty() const { return x0 >= x1 || y0 >= y1; }
+    friend bool operator==(const PixelRect&, const PixelRect&) = default;
+};
+PixelRect full_rect(Size s);
+// 上下左右に by 広げて bounds (0..幅, 0..高さ) に収める
+PixelRect expand_rect(PixelRect r, int by, Size bounds);
+PixelRect expand_rect(PixelRect r, int bx, int by, Size bounds);
+// 段 i-1 で範囲 r の外が 0 なら、cs_down で作る段 i (大きさ dst、ずれ o) で 0 でないかもしれない範囲
+// (cs_down は段 i-1 の画素 2k + o - 2 〜 2k + o + 3 を読む。1px ずつ余裕を持たせる)
+PixelRect down_rect(PixelRect r, int ox, int oy, Size dst);
+// ピラミッドの各段の範囲 (段 0 = r0)
+std::vector<PixelRect> level_rects(const Pyramid& p, PixelRect r0);
+
 // GPU のスレッドグループ数 (n 画素を group 画素ずつ。端数は切り上げ)
 int dispatch_count(int n, int group);
 

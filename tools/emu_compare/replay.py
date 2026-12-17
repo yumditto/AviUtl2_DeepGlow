@@ -29,7 +29,45 @@ class TooBig(Exception):
     pass
 
 
+# D3D11 の線形補間は、画素の中の位置を 8 bit (1/256) に丸めてから混ぜる (D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT)。
+# lavapipe は丸めないので、画素の中心をちょうど読んでもわずかに隣と混ざる。D3D に近づけるため、
+# 線形補間の読み出し (SampleLevel(lin_border, uv, 0)) を、位置を 1/256 に丸めて 4 画素を混ぜる関数に置き換える
+# (REPLAY_SAMPLER=native で置き換えない)
+_D3D_SAMPLE = '''
+float4 d3d_ld(Texture2D<float4> t, int2 q, uint w, uint h) {
+    return (q.x < 0 || q.y < 0 || q.x >= (int)w || q.y >= (int)h) ? float4(0.0, 0.0, 0.0, 0.0) : t.Load(int3(q, 0));
+}
+float4 d3d_lin(Texture2D<float4> t, float2 uv) {
+    uint w, h;
+    t.GetDimensions(w, h);
+    float2 p = uv * float2(w, h) - 0.5;
+    float2 i = floor(p);
+    float2 f = round((p - i) * 256.0) / 256.0;
+    int2 q = int2(i);
+    float4 a = d3d_ld(t, q, w, h), b = d3d_ld(t, q + int2(1, 0), w, h);
+    float4 c = d3d_ld(t, q + int2(0, 1), w, h), d = d3d_ld(t, q + int2(1, 1), w, h);
+    float4 top = (f.x == 0.0) ? a : ((f.x == 1.0) ? b : a * (1.0 - f.x) + b * f.x);
+    float4 bot = (f.x == 0.0) ? c : ((f.x == 1.0) ? d : c * (1.0 - f.x) + d * f.x);
+    return (f.y == 0.0) ? top : ((f.y == 1.0) ? bot : top * (1.0 - f.y) + bot * f.y);
+}
+'''
+
+
+def d3d_sampling(hlsl: bytes) -> bytes:
+    import re
+    s = hlsl.decode('utf-8')
+    n_all = s.count('.SampleLevel(lin_border,')
+    s2, n = re.subn(r'(\w+)\.SampleLevel\(lin_border, (.*?), 0\)', r'd3d_lin(\1, \2)', s)
+    if n != n_all:
+        raise RuntimeError(f'SampleLevel の置き換えが合わない {n} / {n_all}')
+    # 関数は cbuffer・テクスチャの宣言のあと (最初の関数の前) に入れる
+    k = s2.index('bool in_rect') if 'bool in_rect' in s2 else s2.index('float2 layer_uv')
+    return (s2[:k] + _D3D_SAMPLE + s2[k:]).encode('utf-8')
+
+
 def compile_spirv(hlsl: bytes):
+    if os.environ.get('REPLAY_SAMPLER') != 'native':
+        hlsl = d3d_sampling(hlsl)
     key = hashlib.sha256(hlsl).hexdigest()[:16]
     d = os.path.join(CACHE, key)
     os.makedirs(d, exist_ok=True)
@@ -181,7 +219,7 @@ def make_image(role, w, h, seed=1, opaque=None):
         m = np.clip(r - np.hypot(x - cx, y - cy) + 0.5, 0, 1)
         rgb = rgb * (1 - m[..., None]) + col * m[..., None]; a = a * (1 - m) + m
     for _ in range(5):  # 文字のような細い線
-        x0, y0 = rng.uniform(0, w), rng.uniform(0, h); L = rng.uniform(10, w / 3); th = rng.uniform(0, np.pi)
+        x0, y0 = rng.uniform(0, w), rng.uniform(0, h); L = rng.uniform(1, max(2.0, w / 3)); th = rng.uniform(0, np.pi)
         d = np.abs((x - x0) * np.sin(th) - (y - y0) * np.cos(th)); t = (x - x0) * np.cos(th) + (y - y0) * np.sin(th)
         m = np.clip(1.5 - d, 0, 1) * ((t > 0) & (t < L))
         rgb = rgb * (1 - m[..., None]) + 1.0 * m[..., None]; a = a * (1 - m) + m
@@ -265,8 +303,12 @@ def replay(emu, content=None, read=None):
                   for im, _ in uploads]
     vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, None, 0, None,
                             len(to_general), to_general)
-    for im, _ in uploads:  # 作業用は 0 で始める (本物は中身が決まっていないので、どのパスも全部を書くはず)
-        vk.vkCmdClearColorImage(cmd, im['img'], vk.VK_IMAGE_LAYOUT_GENERAL, vk.VkClearColorValue(float32=[0, 0, 0, 0]), 1, [rng])
+    # 作業用の初めの中身。本物は決まっていない (前のフレームの残り) ので、既定は NaN で埋めて、
+    # 書いていない所を読んだら出力に NaN が出るようにする (REPLAY_INIT=zero で 0)。本体の画像はこのあと上書きする
+    init = [0.0] * 4 if os.environ.get('REPLAY_INIT') == 'zero' else [float('nan')] * 4
+    for im, _ in uploads:
+        vk.vkCmdClearColorImage(cmd, im['img'], vk.VK_IMAGE_LAYOUT_GENERAL,
+                                vk.VkClearColorValue(float32=[0.0] * 4 if im is dummy else init), 1, [rng])  # null の代わりは 0
     full = lambda: vk.VkMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                       srcAccessMask=vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
                                       dstAccessMask=vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT |
@@ -284,8 +326,9 @@ def replay(emu, content=None, read=None):
     k = 0
     for ev in emu.trace:
         if ev['op'] == 'dispatch':
-            cb = ev['cb'] + b'\0' * (960 - len(ev['cb']))
-            up[k * CB:k * CB + 960] = cb[:960]
+            n_cb = min(max(960, (len(ev['cb']) + 15) // 16 * 16), CB)  # 1.4.0 は 960 バイト、S16 から 976 バイト
+            cb = ev['cb'] + b'\0' * (n_cb - len(ev['cb']))
+            up[k * CB:k * CB + n_cb] = cb[:n_cb]
             ds = sets[k]
             writes = []
             for i in range(SRV_COUNT):
@@ -305,7 +348,7 @@ def replay(emu, content=None, read=None):
                                                       pImageInfo=[vk.VkDescriptorImageInfo(imageView=im['view'], imageLayout=vk.VK_IMAGE_LAYOUT_GENERAL)]))
             writes.append(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=ds, dstBinding=B_B,
                                                   descriptorCount=1, descriptorType=vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                                  pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=ubuf, offset=k * CB, range=960)]))
+                                                  pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=ubuf, offset=k * CB, range=n_cb)]))
             vk.vkUpdateDescriptorSets(v.dev, len(writes), writes, 0, None)
             vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipes[ev['cs']])
             vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, v.pl, 0, 1, [ds], 0, None)
