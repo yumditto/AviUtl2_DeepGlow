@@ -1,9 +1,15 @@
-# AviUtl2_DeepGlow (DeepGlow2 for AviUtl2)
+# Lumina Glow for AviUtl2 (旧称 DeepGlow2)
 
 AviUtl ExEdit2 用のフィルタプラグイン (.auf2)。After Effects の Deep Glow 2 に相当するグローを目指す。
 オブジェクトのフィルタ効果としても、フィルタオブジェクト (画面全体) としても使う。専用のウィンドウは持たない。
 
-**現在: S7 (レンズダート・画像ベースグロー)。** 実機での確認手順は [docs/S7_実機確認.md](docs/S7_実機確認.md)、見本は [docs/S7_試算.png](docs/S7_試算.png)。
+**現在: 1.4.1 (作り直し版)。** 実機での確認手順は [docs/S15_実機確認.md](docs/S15_実機確認.md)、使い方は [docs/説明書.md](docs/説明書.md)。
+
+> **1.4.1 は作り直した版です。1.4.0 と見た目が少しずれる可能性があります。**
+> 1.0.0〜1.4.0 のソースは作業環境の移動で失われたため、残っていた S7 のソースから作り直しました。
+> 1.4.0 の配布物から取り出せたもの (光の計算のシェーダ全文・設定項目 222 個の名前/範囲/初期値/非表示条件・プリセットの値) は 1.4.0 と同じです。
+> C++ 側の計算 (段の大きさの決め方・光条の明るさ・光芒の伸び方・出現の効き方・ちらつきの揺れ方・ボタンの値の書き方など) は説明書と実機確認の手順書をもとに作り直したので、
+> 同じ設定でも光の大きさ・明るさ・揺れ方などが 1.4.0 と少し違うことがあります。1.4.0 で作った場面はそのまま開けます (設定名が同じため)。
 
 AE の Deep Glow 2 の機能はすべて日本語名で入れる (対応表は下のスケジュール)。
 
@@ -15,7 +21,7 @@ tests/            core の単体テスト
 plugin/           AviUtl2 プラグイン層 (Windows 専用、薄く保つ)
   deepglow2/      plugin_main (設定項目・フィルタ処理) / log
   deepglow2/gpu/  本体の D3D11 を借りて処理する部分 (pipeline・state_guard・texture_pool・gpu_timer)
-  deepglow2/shaders/glow.hlsl  グローのコンピュートシェーダ
+  deepglow2/shaders/glow.hlsl  グローのコンピュートシェーダ (1.4.0 の配布物から取り出したもの)
 tools/            check_hlsl_reserved.py (予約語の検査)・simulate_glow.py (同じ式を CPU で試算)
 third_party/aviutl2_sdk/  AviUtl ExEdit2 Plugin SDK のヘッダ (MIT。VERSION.txt に取り込んだ版)
 ```
@@ -31,9 +37,14 @@ third_party/aviutl2_sdk/  AviUtl ExEdit2 Plugin SDK のヘッダ (MIT。VERSION.
 | S4 | 入力: しきい値の種類・彩度の偏り・入力マスク (レイヤーのアルファ/輝度)・ガンマ補正 (実機確認済み。レイヤー番号は画面の番号 − 1、非表示レイヤーもマスクに使える) | Threshold Mode / Saturation Bias / Input Masking / Gamma Correction |
 | S5 | 色: 色収差 (半径 True / ずらし)・R/G/B 半径倍率・ティント (乗算/オーバーレイ/カラー化/マルチカラー) (実機確認済み) | Chromatic Aberration / RGB Radius Multipliers / Tint |
 | S6 | 出力: 合成モード・トーンマッピング・表示・元画像の不透明度・アンマルチ・ディザ (実機確認済み。0.5.1 で文字の縁の暗い筋を修正) | Blend Mode / Tone Mapping / View / Source Opacity / Unmult |
-| S7 | レンズダート (自動生成 / 画像)・画像ベースグロー (画像ファイル / 別のレイヤー、置き換え / 乗算 / 加算) ← 今ここ | Lens Dirt Texture / Image Based Glow |
-| S8 | 最適化 | |
-| S9 | UI 整理 (グループのリセット)・プリセット・説明書・配布 | Reset Main / Reset Input |
+| S7 | レンズダート (自動生成 / 画像)・画像ベースグロー (画像ファイル / 別のレイヤー、置き換え / 乗算 / 加算) | Lens Dirt Texture / Image Based Glow |
+| S8 | 最適化: 段を中心に揃えて余白をなくす・広げる量 | |
+| S9 | 1.0.0: プリセット・初期値に戻す (ボタン)・説明書・配布 | Reset Main / Reset Input |
+| S10 | 1.1.0: 光条・光の出る範囲・ちらつき・位置マスク | |
+| S11 | 1.2.0: 色空間・瞬き・品質と軽量化 | |
+| S12 | 1.3.0: 名前を Lumina Glow に・分類を「光効果」に・設定名を短く | |
+| S13・S14 | 1.4.0: 光芒・輪郭・出現・段 0 を合成で作る最適化 | |
+| S15 | 1.4.1: S7 のソースから作り直し (上の注意を参照) ← 今ここ | |
 
 ## ビルド
 
@@ -43,7 +54,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 
 # プラグイン (Windows, MSVC)
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 && cmake --build build --config Release
-# → build/plugin/Release/DeepGlow2.auf2
+# → build/plugin/Release/LuminaGlow.auf2 と LuminaGlow_NoButtons.auf2
 
 # プラグインのコンパイル確認 (Linux → MinGW)
 cmake -S . -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/mingw-w64-x86_64.cmake -DDEEPGLOW_BUILD_TESTS=OFF
