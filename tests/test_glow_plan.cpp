@@ -89,19 +89,80 @@ GlowSettings settings(double radius) {
 bool is_multiple(int v, int a) { return a > 0 && v % a == 0; }
 }  // namespace
 
-TEST_CASE("glow_plan: 縦横比 1 は写すだけ (変換なし)、作業空間は 2^(段数-1) の倍数") {
+TEST_CASE("glow_plan: 縦横比 1 は写すだけ (変換なし)、作業空間 = キャンバス (S8)") {
     auto s = settings(100.0);
     s.angle_deg = 37.0;  // 均等なら角度は関係ない
     const auto p = make_glow_plan(s, {301, 101}, true);  // キャンバス 701x501
     CHECK(!p.main.warp.stretched);
-    const int align = 1 << (static_cast<int>(p.main.weights.size()) - 1);
-    CHECK(is_multiple(p.main.warp.work.width, align));
-    CHECK(is_multiple(p.main.warp.work.height, align));
-    CHECK(p.main.warp.work.width >= 701 && p.main.warp.work.width < 701 + align);
-    // キャンバスは整数の位置に置かれる (origin - キャンバス中心 が整数)
-    const double px = p.main.warp.origin[0] - 701 * 0.5, py = p.main.warp.origin[1] - 501 * 0.5;
-    CHECK(near(px, std::round(px)) && near(py, std::round(py)));
+    CHECK((p.main.warp.work == Size{701, 501}));
+    CHECK(near(p.main.warp.origin[0], 350.5) && near(p.main.warp.origin[1], 250.5));
     CHECK(p.main.warp.taps == 1);
+    CHECK(p.main.pyramid.size.size() == p.main.weights_rgb.size());
+}
+
+TEST_CASE("glow_plan: 段 0 を合成で作るのは 変換なし・開始段 0・4 段以上 (S14)") {
+    auto s = settings(100.0);
+    CHECK(make_glow_plan(s, {640, 360}, true).fuse_level0);
+    s.aspect = 1.5;
+    CHECK(!make_glow_plan(s, {640, 360}, true).fuse_level0);
+    s.aspect = 1.0;
+    s.downsample = 1;
+    CHECK(!make_glow_plan(s, {640, 360}, true).fuse_level0);
+    s.downsample = 0;
+    s.radius = 3.0;  // 段が少ない
+    CHECK(!make_glow_plan(s, {640, 360}, true).fuse_level0);
+}
+
+TEST_CASE("glow_plan: 広げる量で余白が減る (S8)") {
+    auto s = settings(100.0);
+    s.expand_amount = 0.5;
+    CHECK(make_glow_plan(s, {300, 100}, true).margin == 100);
+    s.expand_amount = 0.0;
+    CHECK(make_glow_plan(s, {300, 100}, true).margin == 0);
+}
+
+TEST_CASE("glow_plan: 光条は 本数/2 本の線、短い方 0 で 1 本おきを作らない (S10)") {
+    auto s = settings(50.0);
+    s.rays.enabled = true;
+    s.rays.count = 8;
+    auto p = make_glow_plan(s, {400, 300}, true);
+    CHECK(p.rays.size() == 4);
+    for (const auto& r : p.rays) CHECK(r.warp.stretched);
+    s.rays.short_ratio = 0.0;
+    p = make_glow_plan(s, {400, 300}, true);
+    CHECK(p.rays.size() == 2);
+    s.rays.count = 12;
+    s.rays.short_ratio = 0.5;
+    CHECK(make_glow_plan(s, {400, 300}, true).rays.size() == 6);
+    // 余白は光条の長さに合わせて広がる
+    s.rays.length = 4.0;
+    CHECK(make_glow_plan(s, {400, 300}, true).margin == 400);
+    s.rays.enabled = false;
+    CHECK(make_glow_plan(s, {400, 300}, true).rays.empty());
+}
+
+TEST_CASE("glow_plan: 光芒の余白は 長さ / (1 - 長さ) × 中心から角までの距離 (S13)") {
+    ShineSettings sh;
+    sh.enabled = true;
+    sh.length = 0.5;
+    CHECK(shine_margin({300, 400}, sh) == 250);  // 角まで 250 → 250 × 0.5 / 0.5
+    sh.cx = 150;
+    CHECK(shine_margin({300, 400}, sh) == static_cast<int>(std::ceil(std::hypot(300.0, 200.0))));
+    sh.enabled = false;
+    CHECK(shine_margin({300, 400}, sh) == 0);
+}
+
+TEST_CASE("blur_kernel: 重みの和は 1、組は線形補間の位置 (S11)") {
+    for (int q = 0; q < 3; ++q) {
+        const auto qp = quality_params(static_cast<Quality>(q));
+        const auto k = blur_kernel(qp.blur_sigma, qp.taps);
+        const double total = k.bk0[0] + 2.0 * (k.bk0[2] + k.bk1[0]);
+        CHECK(near(total, 1.0, 1e-5));
+        CHECK(k.bk1[1] >= 1.0f && k.bk1[1] <= 2.0f);
+        CHECK(k.bk0[1] > 1.0f && k.bk0[1] < 2.0f);
+    }
+    const auto k = blur_kernel(1.0, 0);
+    CHECK(near(k.bk0[0], 1.0) && k.bk1[1] == 0.0f);
 }
 
 TEST_CASE("glow_plan: 縦横比の効きは 0 / 2 で 1:8 まで") {

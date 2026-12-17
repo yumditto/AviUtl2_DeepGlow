@@ -1,3 +1,5 @@
+#include <cmath>
+
 #include "deepglow/plan.hpp"
 #include "test_helpers.hpp"
 
@@ -51,6 +53,34 @@ TEST_CASE("pyramid_sizes: 1/2 ずつ、端数は切り上げ") {
     CHECK((t[3] == Size{1, 1}));
     CHECK(pyramid_sizes({0, 10}, 3).empty());
     CHECK(pyramid_sizes({10, 10}, 100).size() == static_cast<std::size_t>(kMaxLevels));
+}
+
+TEST_CASE("make_pyramid: 中心がどの段でも同じ位置に重なる、余白は 1px 以下 (S8)") {
+    for (int w : {701, 702, 5133}) {
+        const auto p = make_pyramid({w, 501}, w * 0.5, 250.5, 8);
+        CHECK(p.size.size() == 8);
+        for (std::size_t i = 1; i < p.size.size(); ++i) {
+            // 段 i の画素 k は段 i-1 の画素 2k + o に対応: 中心は (c - o) / 2
+            CHECK(std::fabs(p.cx[i] - (p.cx[i - 1] - p.ox[i]) * 0.5) < 1e-9);
+            CHECK(p.ox[i] == 0 || p.ox[i] == -1);
+            // 段 i-1 を覆う (2 × 大きさ + o >= 前の段)
+            CHECK(2 * p.size[i].width + p.ox[i] >= p.size[i - 1].width);
+            CHECK(2 * p.size[i].width + p.ox[i] <= p.size[i - 1].width + 2);
+        }
+    }
+    // 偶数の大きさで中心が境目なら、どの段も中心は整数 (境目)
+    const auto e = make_pyramid({1024, 512}, 512, 256, 6);
+    for (double c : e.cx) CHECK(c == std::floor(c));
+}
+
+TEST_CASE("level_uv_map: 段 0 の中心は各段の中心へ") {
+    const auto p = make_pyramid({701, 501}, 350.5, 250.5, 6);
+    for (int l = 0; l < 6; ++l) {
+        float s[4];
+        level_uv_map(p, l, s);
+        const double u = 350.5 * s[0] + s[2];
+        CHECK(std::fabs(u * p.size[static_cast<std::size_t>(l)].width - p.cx[static_cast<std::size_t>(l)]) < 1e-3);
+    }
 }
 
 TEST_CASE("dispatch_count: 切り上げ") {

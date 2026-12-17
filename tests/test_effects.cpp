@@ -1,0 +1,96 @@
+#include <cmath>
+
+#include "deepglow/effects.hpp"
+#include "test_helpers.hpp"
+
+using namespace deepglow;
+
+namespace {
+bool near(double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= eps; }
+}  // namespace
+
+TEST_CASE("flicker: なし・強さ 0 は 1、同じ時刻は同じ値、範囲は 1 - 強さ 〜 1") {
+    CHECK(flicker_gain(FlickerType::None, 0.5, 8, 0, 1.0) == 1.0);
+    CHECK(flicker_gain(FlickerType::Smooth, 0.0, 8, 0, 1.0) == 1.0);
+    for (auto type : {FlickerType::Smooth, FlickerType::Blink}) {
+        double lo = 1.0, hi = 0.0;
+        for (int i = 0; i < 2000; ++i) {
+            const double t = i / 60.0;
+            const double g = flicker_gain(type, 0.5, 8, 3, t);
+            CHECK(g >= 0.5 - 1e-9 && g <= 1.0 + 1e-9);
+            CHECK(g == flicker_gain(type, 0.5, 8, 3, t));
+            lo = std::min(lo, g);
+            hi = std::max(hi, g);
+        }
+        CHECK(hi - lo > 0.1);  // ちゃんと揺れる
+    }
+    // シードで揺れ方が変わる
+    CHECK(flicker_gain(FlickerType::Smooth, 0.5, 8, 1, 0.37) != flicker_gain(FlickerType::Smooth, 0.5, 8, 2, 0.37));
+}
+
+TEST_CASE("flicker: 点滅はほとんどの時間明るく、ときどき大きく暗くなる") {
+    int dark = 0;
+    const int n = 6000;
+    for (int i = 0; i < n; ++i)
+        if (flicker_gain(FlickerType::Blink, 1.0, 8, 0, i / 60.0) < 0.5) ++dark;
+    CHECK(dark > n / 20 && dark < n / 3);
+}
+
+TEST_CASE("position_mask: 円形の中は 1、外は 1 - 強さ、反転で逆") {
+    PositionMask m;
+    m.shape = MaskShape::Circle;
+    m.cx = 500;
+    m.cy = 500;
+    m.half_w = m.half_h = 100;
+    m.blur = 10;
+    m.strength = 1.0;
+    CHECK(near(position_mask_value(m, 499.5, 499.5), 1.0));
+    CHECK(near(position_mask_value(m, 800, 500), 0.0));
+    m.strength = 0.5;
+    CHECK(near(position_mask_value(m, 800, 500), 0.5));
+    m.invert = true;
+    CHECK(near(position_mask_value(m, 499.5, 499.5), 0.5));
+    CHECK(near(position_mask_value(m, 800, 500), 1.0));
+}
+
+TEST_CASE("position_mask: 線形は角度の向きへ弱まる (角度 0 で右)、長方形は回る") {
+    PositionMask m;
+    m.shape = MaskShape::Linear;
+    m.cx = m.cy = 0;
+    m.blur = 10;
+    CHECK(near(position_mask_value(m, -100, 0), 1.0));
+    CHECK(near(position_mask_value(m, 100, 0), 0.0));
+    m.angle_deg = 90;  // 下が弱い
+    CHECK(near(position_mask_value(m, 0, 100), 0.0, 1e-6));
+    CHECK(near(position_mask_value(m, 100, -100), 1.0, 1e-6));
+    m.shape = MaskShape::Rect;
+    m.angle_deg = 45;
+    m.half_w = m.half_h = 50;
+    m.blur = 1;
+    CHECK(near(position_mask_value(m, 60, -0.5), 1.0));  // 45° 回すと角が x 軸上の 70.7 に来る
+    CHECK(position_mask_value(m, 70, 70) < 0.01);
+}
+
+TEST_CASE("reveal: 100% は設定のまま、0% は光らない、途中は単調") {
+    auto r = reveal(1.0, 0.3);
+    CHECK(near(r.threshold, 0.3) && near(r.gain, 1.0));
+    r = reveal(0.0, 0.3);
+    CHECK(near(r.threshold, 1.0) && near(r.gain, 0.0));
+    double prev_g = -1, prev_t = 2;
+    for (int i = 0; i <= 20; ++i) {
+        const auto x = reveal(i / 20.0, 0.1);
+        CHECK(x.gain >= prev_g && x.threshold <= prev_t);
+        prev_g = x.gain;
+        prev_t = x.threshold;
+    }
+}
+
+TEST_CASE("shine_passes: 全体で 1 / (1 - 長さ) まで伸びる") {
+    const auto p = shine_passes(0.5, 2.0);
+    double total = 0.0;
+    for (const auto& s : p) total += s.step * (kShineTaps - 1);
+    CHECK(near(std::exp(total), 2.0, 1e-5));
+    CHECK(near(p[1].step, p[0].step * kShineTaps, 1e-9));
+    const auto z = shine_passes(0.0, 2.0);
+    CHECK(z[0].step == 0.0f);
+}

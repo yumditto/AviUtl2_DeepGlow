@@ -35,6 +35,19 @@ int pyramid_levels(double radius_px, Size src, double base_sigma = 1.0);
 // シェーダの縮小は「書く側の画素中心 → 読む側の uv」で対応させるので、奇数の大きさでもずれない
 std::vector<Size> pyramid_sizes(Size src, int levels);
 
+// 段を中心に揃えたピラミッド (S8)。段 i+1 の画素 k は段 i の画素 2k + o, 2k + 1 + o に対応する (o は 0 か -1)。
+// o は「段 i でのキャンバス中心の位置」の整数部の偶奇で決め、どの段でもキャンバス中心が同じ形 (画素の境目 / 中心) に来るようにする。
+// 余白は各段で 1px 以下 (S7 までは 2^(段数-1) の倍数まで広げていた)
+struct Pyramid {
+    std::vector<Size> size;       // 段ごとの大きさ
+    std::vector<double> cx, cy;   // 段ごとのキャンバス中心の位置 (その段の px)
+    std::vector<int> ox, oy;      // 段 i を作るときの o (段 0 は 0)
+};
+Pyramid make_pyramid(Size work, double center_x, double center_y, int levels);
+
+// 段 0 の px → 段 level の uv の変換 (uv = px × s[0..1] + s[2..3])。シェーダの l0_s / ray_s と同じ形
+void level_uv_map(const Pyramid& p, int level, float s[4]);
+
 // GPU のスレッドグループ数 (n 画素を group 画素ずつ。端数は切り上げ)
 int dispatch_count(int n, int group);
 

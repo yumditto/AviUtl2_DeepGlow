@@ -49,6 +49,43 @@ std::vector<Size> pyramid_sizes(Size src, int levels) {
     return out;
 }
 
+Pyramid make_pyramid(Size work, double center_x, double center_y, int levels) {
+    Pyramid p;
+    if (work.width <= 0 || work.height <= 0 || levels <= 0) return p;
+    const int n = std::min(levels, kMaxLevels);
+    Size s = work;
+    double cx = center_x, cy = center_y;
+    int ox = 0, oy = 0;
+    for (int i = 0; i < n; ++i) {
+        p.size.push_back(s);
+        p.cx.push_back(cx);
+        p.cy.push_back(cy);
+        p.ox.push_back(ox);
+        p.oy.push_back(oy);
+        // 次の段: 中心の整数部が奇数なら 1px 左 (上) に広げてから半分にする
+        ox = -(static_cast<int>(std::floor(cx)) & 1);
+        oy = -(static_cast<int>(std::floor(cy)) & 1);
+        s = {std::max(1, (s.width - ox + 1) / 2), std::max(1, (s.height - oy + 1) / 2)};
+        cx = (cx - ox) * 0.5;
+        cy = (cy - oy) * 0.5;
+    }
+    return p;
+}
+
+void level_uv_map(const Pyramid& p, int level, float s[4]) {
+    if (p.size.empty()) {
+        s[0] = s[1] = s[2] = s[3] = 0.0f;
+        return;
+    }
+    const auto l = static_cast<std::size_t>(std::clamp(level, 0, static_cast<int>(p.size.size()) - 1));
+    const double k = std::ldexp(1.0, -static_cast<int>(l));
+    const double w = p.size[l].width, h = p.size[l].height;
+    s[0] = static_cast<float>(k / w);
+    s[1] = static_cast<float>(k / h);
+    s[2] = static_cast<float>((p.cx[l] - p.cx[0] * k) / w);
+    s[3] = static_cast<float>((p.cy[l] - p.cy[0] * k) / h);
+}
+
 int dispatch_count(int n, int group) {
     if (n <= 0 || group <= 0) return 0;
     return (n + group - 1) / group;

@@ -17,6 +17,52 @@ QualityParams quality_params(Quality q) {
     }
 }
 
+BlurKernel blur_kernel(double sigma, int taps) {
+    BlurKernel k;
+    const double sg = std::max(std::isfinite(sigma) ? sigma : 1.0, 0.1);
+    const int t = std::clamp(taps, 0, 4);  // 片側 4 タップ (= 組 2 つ) まで
+    double w[5] = {1.0, 0.0, 0.0, 0.0, 0.0};
+    double total = 1.0;
+    for (int i = 1; i <= t; ++i) {
+        w[i] = std::exp(-0.5 * i * i / (sg * sg));
+        total += 2.0 * w[i];
+    }
+    for (double& v : w) v /= total;
+    k.bk0[0] = static_cast<float>(w[0]);
+    int pairs = 0;
+    for (int pr = 0; pr < 2; ++pr) {
+        const int a = 1 + 2 * pr, b = a + 1;
+        const double wa = a <= t ? w[a] : 0.0, wb = b <= t ? w[b] : 0.0;
+        if (wa + wb <= 0.0) break;
+        const double pos = (a * wa + b * wb) / (wa + wb);
+        if (pr == 0) {
+            k.bk0[1] = static_cast<float>(pos);
+            k.bk0[2] = static_cast<float>(wa + wb);
+        } else {
+            k.bk0[3] = static_cast<float>(pos);
+            k.bk1[0] = static_cast<float>(wa + wb);
+        }
+        ++pairs;
+    }
+    k.bk1[1] = static_cast<float>(pairs);
+    return k;
+}
+
+int shine_margin(Size src, const ShineSettings& s) {
+    if (!s.enabled || src.width <= 0 || src.height <= 0) return 0;
+    const double len = std::clamp(std::isfinite(s.length) ? s.length : 0.0, 0.0, 0.95);
+    if (len <= 0.0) return 0;
+    const double cx = std::isfinite(s.cx) ? s.cx : 0.0, cy = std::isfinite(s.cy) ? s.cy : 0.0;
+    double far = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const double x = ((i & 1) ? 0.5 : -0.5) * src.width - cx;
+        const double y = ((i & 2) ? 0.5 : -0.5) * src.height - cy;
+        far = std::max(far, std::hypot(x, y));
+    }
+    const double want = std::ceil(far * len / (1.0 - len));
+    return want >= kMaxTextureSize ? kMaxTextureSize : static_cast<int>(want);
+}
+
 void aspect_axes(double aspect, double& kx, double& ky) {
     const double e = std::clamp(std::isfinite(aspect) ? aspect : 1.0, 0.0, 2.0) - 1.0;  // -1〜1
     const double k = std::exp2(-kAspectStops * std::fabs(e));
@@ -28,7 +74,6 @@ namespace {
 
 double finite_or(double v, double fallback) { return std::isfinite(v) ? v : fallback; }
 
-int round_up(int v, int align) { return (v + align - 1) / align * align; }
 
 struct LayerInput {
     double radius = 0.0;  // 長い方向の半径 (キャンバスの px)
@@ -122,7 +167,9 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
         }
         const double hx = (std::fabs(a00) * canvas.width + std::fabs(a01) * canvas.height) * 0.5;
         const double hy = (std::fabs(a10) * canvas.width + std::fabs(a11) * canvas.height) * 0.5;
-        raw = {std::max(1, static_cast<int>(std::ceil(2.0 * hx - 1e-6))), std::max(1, static_cast<int>(std::ceil(2.0 * hy - 1e-6)))};
+        // 偶数に揃える (キャンバス中心 = 作業空間の中心が画素の境目に来る)
+        const auto even = [](double v) { return std::max(2, (static_cast<int>(std::ceil(v - 1e-6)) + 1) / 2 * 2); };
+        raw = {even(2.0 * hx), even(2.0 * hy)};
         // 作業空間の 1 画素はキャンバスで「B の列ベクトル」の範囲を覆う (短い方は必ず 1px)
         const bool x_major = sx <= sy;
         const double major = x_major ? 1.0 / sx : 1.0 / sy;
@@ -145,18 +192,11 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
     }
     const int levels = static_cast<int>(n);
 
-    // 大きさを 2^(段数-1) の倍数 (最低 2 の倍数) に揃える。キャンバス中心は作業空間の画素の境目に来る
-    const int align = std::max(2, 1 << (levels - 1));
-    w.work = {round_up(raw.width, align), round_up(raw.height, align)};
-    if (w.stretched) {
-        w.origin[0] = static_cast<float>(w.work.width / 2);
-        w.origin[1] = static_cast<float>(w.work.height / 2);
-    } else {
-        // 写すだけ: キャンバスを整数の位置に置く (余りは左上を少なく)
-        const int pad_x = (w.work.width - canvas.width) / 2, pad_y = (w.work.height - canvas.height) / 2;
-        w.origin[0] = static_cast<float>(canvas.width * 0.5 + pad_x);
-        w.origin[1] = static_cast<float>(canvas.height * 0.5 + pad_y);
-    }
+    // S8: 作業空間は揃えない。変換なしならキャンバスそのもの (キャンバスの段 0 をそのまま段 0 に使う)
+    w.work = raw;
+    w.origin[0] = static_cast<float>(w.stretched ? w.work.width / 2 : canvas.width * 0.5);
+    w.origin[1] = static_cast<float>(w.stretched ? w.work.height / 2 : canvas.height * 0.5);
+    layer.pyramid = make_pyramid(w.work, w.origin[0], w.origin[1], levels);
 
     // ダウンサンプリング: 下の段の重みを start_level の段にまとめる (光の総量は変えない)
     layer.start_level = std::clamp(in.downsample, 0, levels - 1);
@@ -198,12 +238,21 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
 GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     GlowPlan plan;
     plan.quality = quality_params(s.quality);
+    plan.kernel = blur_kernel(plan.quality.blur_sigma, plan.quality.taps);
     const double radius = std::max(finite_or(s.radius, 0.0), 0.0);
     const bool streak_on = s.streak.enabled && radius > 0.0;
     const double streak_len = streak_on ? radius * std::clamp(finite_or(s.streak.length, 3.0), 0.0, 20.0) : 0.0;
-    plan.margin = (can_expand && s.expand) ? glow_margin(std::max(radius, streak_len), src, kTailFactor) : 0;
+    const bool rays_on = s.rays.enabled && radius > 0.0;
+    const double ray_len = rays_on ? radius * std::clamp(finite_or(s.rays.length, 4.0), 0.0, 20.0) : 0.0;
+    if (can_expand && s.expand) {
+        const double amount = std::clamp(finite_or(s.expand_amount, 1.0), 0.0, 1.0);
+        const int glow = glow_margin(std::max({radius, streak_len, ray_len}), src, kTailFactor * amount);
+        const int shine = static_cast<int>(std::ceil(shine_margin(src, s.shine) * amount));
+        plan.margin = clamp_margin(std::max(glow, shine), src);
+    }
     plan.canvas = expanded_size(src, plan.margin);
-    if (radius <= 0.0 || plan.canvas.width <= 0 || plan.canvas.height <= 0) return plan;
+    if (plan.canvas.width <= 0 || plan.canvas.height <= 0) return plan;
+    if (radius <= 0.0) return plan;
 
     LayerInput main;
     main.radius = radius;
@@ -220,6 +269,8 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     }
     main.tint = &s.tint;
     plan.main = build_layer(main, plan.canvas, plan.quality);
+    plan.fuse_level0 = !plan.main.empty() && !plan.main.warp.stretched && plan.main.start_level == 0 &&
+                       plan.main.levels() >= kFuseMinLevels;
 
     if (streak_on && streak_len > 0.0) {
         LayerInput st;
@@ -229,6 +280,24 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
         st.angle_deg = s.streak.angle_deg;
         st.gain = kStreakGain / std::sqrt(st.ky);  // 細い筋ほど光が長く薄まるので、太さの平方根で明るさを補う
         plan.streak = build_layer(st, plan.canvas, plan.quality);
+    }
+
+    if (rays_on && ray_len > 0.0) {
+        const int lines = std::clamp(s.rays.count / 2, 1, kMaxRayLines);
+        const double short_ratio = std::clamp(finite_or(s.rays.short_ratio, 1.0), 0.0, 1.0);
+        LayerInput rl;
+        rl.kx = 1.0;
+        rl.ky = std::exp2(-1.0 - (kStreakThinStops - 1.0) * (1.0 - std::clamp(finite_or(s.rays.thickness, 0.5), 0.0, 1.0)));
+        rl.falloff = std::clamp(finite_or(s.rays.falloff, 2.75), 0.5, 4.0);
+        rl.gain = kRayGain / std::sqrt(rl.ky);
+        for (int i = 0; i < lines; ++i) {
+            const bool is_short = (i % 2) == 1 && lines >= 2;
+            if (is_short && short_ratio <= 0.0) continue;  // 0 なら 1 本おきの線を作らない
+            rl.radius = ray_len * (is_short ? short_ratio : 1.0);
+            rl.angle_deg = finite_or(s.rays.angle_deg, 0.0) + 180.0 * i / lines;
+            GlowLayer layer = build_layer(rl, plan.canvas, plan.quality);
+            if (!layer.empty()) plan.rays.push_back(std::move(layer));
+        }
     }
     return plan;
 }
