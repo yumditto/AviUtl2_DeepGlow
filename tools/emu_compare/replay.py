@@ -19,6 +19,8 @@ SRV_COUNT = 14
 B_T, B_S, B_U, B_B = 0, 16, 32, 48  # glslang の --stb/--ssb/--sib/--sub の移し先
 ENTRIES = ['cs_prefilter', 'cs_down', 'cs_warp', 'cs_upcombine', 'cs_shine', 'cs_composite']
 FMT = vk.VK_FORMAT_R16G16B16A16_SFLOAT
+# DXGI の形式 → Vulkan (1.5.0 の FFT は R32G32B32A32_FLOAT)
+FMTS = {10: vk.VK_FORMAT_R16G16B16A16_SFLOAT, 2: vk.VK_FORMAT_R32G32B32A32_SFLOAT}
 CACHE = os.path.join(tempfile.gettempdir(), 'lumina_replay_spv')
 
 
@@ -60,13 +62,15 @@ def d3d_sampling(hlsl: bytes) -> bytes:
     s2, n = re.subn(r'(\w+)\.SampleLevel\(lin_border, (.*?), 0\)', r'd3d_lin(\1, \2)', s)
     if n != n_all:
         raise RuntimeError(f'SampleLevel の置き換えが合わない {n} / {n_all}')
-    # 関数は cbuffer・テクスチャの宣言のあと (最初の関数の前) に入れる
-    k = s2.index('bool in_rect') if 'bool in_rect' in s2 else s2.index('float2 layer_uv')
+    # 関数は cbuffer・テクスチャの宣言のあと (最初の関数の前) に入れる。iris.hlsl (1.5.0) は cbuffer の直後
+    if 'bool in_rect' in s2: k = s2.index('bool in_rect')
+    elif 'float2 layer_uv' in s2: k = s2.index('float2 layer_uv')
+    else: k = s2.index('};', s2.index('cbuffer')) + 2
     return (s2[:k] + _D3D_SAMPLE + s2[k:]).encode('utf-8')
 
 
-def compile_spirv(hlsl: bytes):
-    if os.environ.get('REPLAY_SAMPLER') != 'native':
+def compile_spirv(hlsl: bytes, entries=ENTRIES):
+    if os.environ.get('REPLAY_SAMPLER') != 'native' and b'SampleLevel(lin_border,' in hlsl:
         hlsl = d3d_sampling(hlsl)
     key = hashlib.sha256(hlsl).hexdigest()[:16]
     d = os.path.join(CACHE, key)
@@ -75,7 +79,7 @@ def compile_spirv(hlsl: bytes):
     if not os.path.exists(src):
         open(src, 'wb').write(hlsl)
     out = {}
-    for e in ENTRIES:
+    for e in entries:
         spv = os.path.join(d, e + '.spv')
         if not os.path.exists(spv):
             r = subprocess.run(['glslangValidator', '-D', '-V', '-S', 'comp', '-e', e, '--source-entrypoint', e, '--hlsl-offsets',
@@ -169,9 +173,9 @@ class Vk:
         self.garbage.append(('buf', b, m))
         return b, m
 
-    def image(self, w, h):
+    def image(self, w, h, fmt=FMT):
         img = vk.vkCreateImage(self.dev, vk.VkImageCreateInfo(
-            sType=vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, imageType=vk.VK_IMAGE_TYPE_2D, format=FMT,
+            sType=vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, imageType=vk.VK_IMAGE_TYPE_2D, format=fmt,
             extent=vk.VkExtent3D(width=w, height=h, depth=1), mipLevels=1, arrayLayers=1, samples=vk.VK_SAMPLE_COUNT_1_BIT,
             tiling=vk.VK_IMAGE_TILING_OPTIMAL,
             usage=vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -182,10 +186,10 @@ class Vk:
             memoryTypeIndex=self.memtype(req.memoryTypeBits, 0)), None)
         vk.vkBindImageMemory(self.dev, img, m, 0)
         view = vk.vkCreateImageView(self.dev, vk.VkImageViewCreateInfo(
-            sType=vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, image=img, viewType=vk.VK_IMAGE_VIEW_TYPE_2D, format=FMT,
+            sType=vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, image=img, viewType=vk.VK_IMAGE_VIEW_TYPE_2D, format=fmt,
             subresourceRange=vk.VkImageSubresourceRange(aspectMask=vk.VK_IMAGE_ASPECT_COLOR_BIT, levelCount=1, layerCount=1)), None)
         self.garbage.append(('img', img, m, view))
-        return {'img': img, 'view': view, 'w': w, 'h': h}
+        return {'img': img, 'view': view, 'w': w, 'h': h, 'fmt': fmt}
 
     def free_all(self):
         for g in self.garbage:
@@ -230,13 +234,21 @@ def make_image(role, w, h, seed=1, opaque=None):
     return out.astype(np.float16)
 
 
-def replay(emu, content=None, read=None):
-    """emu.run_frame(...) を tracing=True で動かしたあとに呼ぶ。出力の画像 (h, w, 4) の float32 を返す"""
+def replay(emu, content=None, read=None, upto=None):
+    """emu.run_frame(...) を tracing=True で動かしたあとに呼ぶ。出力の画像 (h, w, 4) の float32 を返す。
+    upto: 記録の先頭からこの数だけ流す (途中の作業用テクスチャを read で読むとき。1.5.0)"""
+    trace = emu.trace if upto is None else emu.trace[:upto]
     content = content or (lambda role, w, h: make_image(role, w, h))
     v = vkctx()
     spirv = getattr(emu, '_spirv', None)
-    if spirv is None:
-        spirv = emu._spirv = compile_spirv(emu.hlsl)
+    if spirv is None or set(getattr(emu, 'entry_src', {})) - set(spirv):
+        spirv = dict(compile_spirv(emu.hlsl))
+        # 1.5.0: glow.hlsl 以外のシェーダ (iris.hlsl) は、その文で本体が作った入口だけ
+        by_src = {}
+        for e, src in getattr(emu, 'entry_src', {}).items():
+            if e not in spirv: by_src.setdefault(src, []).append(e)
+        for src, es in by_src.items(): spirv.update(compile_spirv(src, es))
+        emu._spirv = spirv
     pipes = v.pipelines(spirv)
     images = {}
     uploads = []
@@ -244,7 +256,8 @@ def replay(emu, content=None, read=None):
     def img_of(h):
         if h not in images:
             o = emu.objs[h]
-            images[h] = v.image(o['w'], o['h'])
+            fmt = FMTS.get(o['desc'][4], FMT) if o.get('desc') else FMT
+            images[h] = v.image(o['w'], o['h'], fmt)
             role = o.get('role')
             if role and (role == 'src' or role.startswith('res:')):
                 uploads.append((images[h], content(role, o['w'], o['h'])))
@@ -253,7 +266,7 @@ def replay(emu, content=None, read=None):
         return images[h]
 
     out_h = emu.cur_img if read is None else read
-    for ev in emu.trace:
+    for ev in trace:
         if ev['op'] == 'dispatch':
             for t in list(ev['srv'].values()) + list(ev['uav'].values()): img_of(t)
         elif ev['op'] in ('copy', 'copyregion'):
@@ -261,13 +274,13 @@ def replay(emu, content=None, read=None):
         elif ev['op'] == 'clear':
             img_of(ev['dst'])
     out_img = img_of(out_h)
-    texels = sum(im['w'] * im['h'] for im in images.values())
+    texels = sum(im['w'] * im['h'] * (2 if im['fmt'] != FMT else 1) for im in images.values())
     if texels > MAX_TEXELS:
         v.free_all()
         raise TooBig(f'{texels / 1e6:.0f} M texels')
     dummy = v.image(1, 1); uploads.append((dummy, None))
 
-    nd = sum(1 for e in emu.trace if e['op'] == 'dispatch')
+    nd = sum(1 for e in trace if e['op'] == 'dispatch')
     dpool = vk.vkCreateDescriptorPool(v.dev, vk.VkDescriptorPoolCreateInfo(
         sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=max(nd, 1),
         poolSizeCount=4, pPoolSizes=[
@@ -324,7 +337,7 @@ def replay(emu, content=None, read=None):
         sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool=dpool, descriptorSetCount=nd,
         pSetLayouts=[v.dsl] * nd)) if nd else []
     k = 0
-    for ev in emu.trace:
+    for ev in trace:
         if ev['op'] == 'dispatch':
             n_cb = min(max(960, (len(ev['cb']) + 15) // 16 * 16), CB)  # 1.4.0 は 960 バイト、S16 から 976 バイト
             cb = ev['cb'] + b'\0' * (n_cb - len(ev['cb']))

@@ -137,6 +137,9 @@ public:
     // 持っている D3D のオブジェクトをすべて手放す (プラグインの終了時)
     void release() { *this = Pipeline{}; }
 
+    // 処理は続けられたが、ログに残したいこと (絞りのシェーダを作れず指数で代わりに描いた、など。1.5.0)
+    const std::wstring& notice() const { return notice_; }
+
 private:
     bool ensure_device(ID3D11Device* device, std::wstring& error);
     struct Pass;
@@ -144,12 +147,24 @@ private:
     void dispatch(ID3D11DeviceContext* ctx, const Pass& pass);
     // 光の層 1 つを作る (キャンバスの段 0 → 作業空間 → 縮小 → 足し上げ)。戻り値はその層の光 (top 段)
     PoolTexture* run_layer(ID3D11DeviceContext* ctx, const GlowLayer& layer, const LayerRun& run, std::wstring& error);
+    // 絞り (1.5.0): 段 j の画像 src を絞りの形の光と FFT でたたみ込む (iris.hlsl)。戻り値は段 j の大きさの光。
+    // wide_out があれば、段 wide_at 以上の光の割合を掛けた「広い光」も作る
+    bool ensure_iris(std::wstring& error);
+    // rect = 段 j で光の元が 0 でないかもしれない範囲 (S16。外は読まない)
+    PoolTexture* run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisPlan& ip, PoolTexture* src,
+                          const PixelRect& rect, const LayerRun& run, PoolTexture** wide_out, int wide_at, std::wstring& error);
     bool make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what, std::wstring& error);
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3DDeviceContextState> own_state_;
     ComPtr<ID3D11ComputeShader> cs_prefilter_, cs_down_, cs_warp_, cs_upcombine_, cs_shine_, cs_composite_;
     ComPtr<ID3D11Buffer> cb_;
+    // 絞り (1.5.0)。使うときに初めて作る (作れなければ指数で描き、notice_ に残す)
+    ComPtr<ID3D11ComputeShader> cs_iris_kernel_, cs_iris_source_, cs_iris_cols_, cs_iris_multiply_, cs_iris_output_,
+        cs_iris_shift_;
+    ComPtr<ID3D11Buffer> cb_iris_;
+    bool iris_failed_ = false;
+    std::wstring notice_;
     ComPtr<ID3D11SamplerState> lin_border_, point_border_;
     ComPtr<ID3D11Texture2D> staging_;  // read_pixel 用 (1x1)
     TexturePool pool_;

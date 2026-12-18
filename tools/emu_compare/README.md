@@ -33,6 +33,14 @@ python3 -I tools/emu_compare/buttons.py              # プリセット・初期�
 1.4.5 でグループの並びとプリセットの名前を変えたので、並びの違う版どうしでは、項目は並びを問わずに対応させ、
 buttons.py は書く順番を問わず、プリセットの名前は選択肢の値 (0〜10) で対応させて比べます。
 
+1.5.0 で項目を足した (絞り) ので、NEW にしかない項目は `LUMINA_NEW_ITEMS` (カンマ区切り) で指定します。
+その項目は NEW の初期値のまま比べ、buttons.py はその項目の読み書きを除き、ログの「N 項目」からその分を引いて比べます。
+診断のログの末尾に付く絞りの計画 (`| 絞り: 段=-1 …`、絞りを使っていないとき) も消して比べます。
+
+```sh
+export LUMINA_NEW_ITEMS=絞り::羽根の数,絞り::丸み,絞り::回転   # 1.4.7 と 1.5.0 を比べるとき
+```
+
 ## 画素で比べる (replay.py / pixels.py)
 
 パスの組み方を変える軽量化では GPU への指示そのものが変わるので、上の比べ方は使えません。
@@ -66,6 +74,20 @@ python3 -I tools/emu_compare/memory.py multi "$LUMINA_NEW"   # 大きさの違�
 
 - drag: 戻した後に、今の大きさの分 (12 MB 前後) だけになっていること (1.4.3 までは 2.3 GB のまま)
 - multi: 2 フレーム目から「作った数」が増えないこと (作り直していない)
+
+## 絞り (アイリス) の確認 (iris_check.py / iris_samples.py、1.5.0)
+
+絞りは FFT でたたみ込むので、前の版と比べる相手がありません。代わりに、式どおりかを確かめます。
+
+```sh
+python3 -I tools/emu_compare/iris_check.py 20                 # 20 通り (決まった 9 通り + ランダム)
+python3 -I tools/emu_compare/iris_samples.py docs/S19_見本.png  # 見本画像 (本物のシェーダで描く)
+```
+
+- iris_check.py: 記録したパスを途中まで流して (replay の `upto`)、FFT に入る前の段の画像と、cs_iris_output の結果を取り出す。
+  定数 (cbuffer IrisParams) から同じ式で形を numpy (倍精度) で作り直し、ふつうのたたみ込み (折り返しのない大きさ) をした答えと比べる。
+  差が明るさの 0.3% (+ 値の 0.2%) を超える画素が 0 で、光の元の範囲の中に NaN (書いていない所) が無く、出力に NaN が無ければ OK
+- replay.py は 1.5.0 から、glow.hlsl 以外のシェーダ (iris.hlsl) と、R32G32B32A32_FLOAT の作業用テクスチャも扱う
 
 ## 限界
 

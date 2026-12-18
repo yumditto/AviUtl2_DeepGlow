@@ -57,15 +57,24 @@ def diff_frames(pa, pb, ea=None, eb=None, max_lines=40):
 def fmt(t):
     return '(' + ', '.join(f'{x:.6g}' if isinstance(x, float) else str(x) for x in t) + ')'
 
+# NEW で足した項目 (カンマ区切り)。比べるときは NEW の初期値のまま (1.5.0: 絞り::羽根の数,絞り::丸み,絞り::回転)
+NEW_ITEMS = set(filter(None, os.environ.get('LUMINA_NEW_ITEMS', '').split(',')))
+
+
+def norm_log(line):
+    # 1.5.0 の診断のログは末尾に絞りの計画が付く。絞りを使っていなければ消して比べる
+    return line.replace(' | 絞り: 段=-1 FFT=0x0 帯=0', '') if isinstance(line, str) else line
+
+
 class Pair:
     def __init__(self):
         self.a = Emu(ORIG); self.a.init()
         self.b = Emu(NEW); self.b.init()
-        # 1.4.5 でグローの並びを変えたので、並びは問わず同じ項目があること
-        assert sorted(self.a.items) == sorted(self.b.items)
+        # 1.4.5 でグローの並びを変えたので、並びは問わず同じ項目があること (NEW で足した項目は除く)
+        assert sorted(self.a.items) == sorted(k for k in self.b.items if k not in NEW_ITEMS)
     def run(self, settings, **kw):
-        pa = self.a.run_frame(settings, **kw); ea = list(self.a.events); la = list(self.a.log)
-        pb = self.b.run_frame(settings, **kw); eb = list(self.b.events); lb = list(self.b.log)
+        pa = self.a.run_frame(settings, **kw); ea = list(self.a.events); la = [norm_log(x) for x in self.a.log]
+        pb = self.b.run_frame(settings, **kw); eb = list(self.b.events); lb = [norm_log(x) for x in self.b.log]
         return pa, pb, ea, eb, la, lb
 
 if __name__ == '__main__':

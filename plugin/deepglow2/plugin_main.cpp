@@ -40,7 +40,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.4.7"
+#define DG_VERSION L"1.5.0"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -92,7 +92,8 @@ auto preset_kind = FILTER_ITEM_SELECT(L"プリセット::種類", 0, preset_kind
 auto preset_apply = FILTER_ITEM_BUTTON(L"プリセット::適用", apply_preset);
 #endif
 auto group_glow = FILTER_ITEM_GROUP(L"グロー");
-FILTER_ITEM_SELECT::ITEM glow_mode_list[] = {{L"指数 (物理的)", 0}, {L"ガウス", 1}, {nullptr, 0}};
+// 1.5.0: 「絞り (アイリス)」を足した (段と重みは指数と同じで、外側の光を絞りの形にする)
+FILTER_ITEM_SELECT::ITEM glow_mode_list[] = {{L"指数 (物理的)", 0}, {L"ガウス", 1}, {L"絞り (アイリス)", 2}, {nullptr, 0}};
 auto glow_mode = FILTER_ITEM_SELECT(L"グロー::種類", 0, glow_mode_list);
 auto radius = FILTER_ITEM_TRACK(L"半径", 100.0, 0.0, 3000.0, 0.1);
 auto radius_r = FILTER_ITEM_TRACK(L"半径の倍率R", 1.0, 0.0, 4.0, 0.001);
@@ -101,9 +102,17 @@ auto radius_b = FILTER_ITEM_TRACK(L"半径の倍率B", 1.0, 0.0, 4.0, 0.001);
 auto exposure = FILTER_ITEM_TRACK(L"露出", 0.0, -10.0, 10.0, 0.01);
 auto reveal_amount = FILTER_ITEM_TRACK(L"グロー::出現", 100.0, 0.0, 100.0, 0.1);
 auto falloff = FILTER_ITEM_TRACK(L"減衰", 2.0, 0.5, 4.0, 0.01);
+// 絞り (1.5.0): 種類が「絞り」のときだけ出す
+auto iris_blades = FILTER_ITEM_TRACK(L"絞り::羽根の数", 6.0, 3.0, 16.0, 1.0);
+auto iris_round = FILTER_ITEM_TRACK(L"絞り::丸み", 0.0, 0.0, 100.0, 0.1);
+auto iris_rotation = FILTER_ITEM_TRACK(L"絞り::回転", 0.0, -360.0, 360.0, 0.01);
 FILTER_ITEM_SELECT::ITEM blend_mode_list[] = {{L"加算", 0}, {L"スクリーン", 1}, {L"比較(明)", 2}, {nullptr, 0}};
 auto blend_mode = FILTER_ITEM_SELECT(L"合成モード", 0, blend_mode_list);
-auto hide_1 = FILTER_ITEM_HIDE_RULE(L"減衰", L"グロー::種類", Op::NOT_EQUAL, 0);
+// 減衰は指数・絞りで使う (1.5.0 で「指数のときだけ」から「ガウスでないとき」に)
+auto hide_1 = FILTER_ITEM_HIDE_RULE(L"減衰", L"グロー::種類", Op::EQUAL, 1);
+auto hide_77 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_78 = FILTER_ITEM_HIDE_RULE(L"絞り::丸み", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_79 = FILTER_ITEM_HIDE_RULE(L"絞り::回転", L"グロー::種類", Op::NOT_EQUAL, 2);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_glow = FILTER_ITEM_BUTTON(L"グロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"グロー"); });
 #endif
@@ -372,7 +381,7 @@ auto dump_settings = FILTER_ITEM_BUTTON(L"設定をログに出す", dump_settin
 void* items[] = {
     DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_BUTTON(&preset_apply)
     &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
-    &blend_mode, &hide_1, DG_BUTTON(&reset_glow)
+    &iris_blades, &iris_round, &iris_rotation, &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, DG_BUTTON(&reset_glow)
     &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref,
     &mask_layer, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input)
     &group_style, &aspect, &angle, &ca_mode, &ca_strength, &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8,
@@ -638,16 +647,17 @@ void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, 
 //---------------------------------------------------------------------
 // 状態が変わったときだけ、種別・大きさ・段数・余白をログに出す
 void log_diag_if_changed(FILTER_PROC_VIDEO* video, ID3D11Texture2D* src, bool is_filter, const deepglow::GlowPlan& plan) {
-    wchar_t buf[700];
-    std::swprintf(buf, 700,
+    wchar_t buf[900];
+    std::swprintf(buf, 900,
                   L"種別=%ls 元画像=%ls 余白=%d → %dx%d | グロー: 作業空間=%dx%d 読み取り×%d 段数=%lu 開始段=%d | "
-                  L"筋: 作業空間=%dx%d 読み取り×%d 段数=%lu | 光条: 線=%lu | 半径=%.1f",
+                  L"筋: 作業空間=%dx%d 読み取り×%d 段数=%lu | 光条: 線=%lu | 半径=%.1f | 絞り: 段=%d FFT=%dx%d 帯=%lu",
                   is_filter ? L"フィルタオブジェクト" : L"オブジェクト", desc_text(src).c_str(), plan.margin, plan.canvas.width,
                   plan.canvas.height, plan.main.warp.work.width, plan.main.warp.work.height, plan.main.warp.taps,
                   static_cast<unsigned long>(plan.main.weights.size()), plan.main.start_level,
                   plan.streak.warp.work.width, plan.streak.warp.work.height,
                   plan.streak.warp.taps, static_cast<unsigned long>(plan.streak.weights.size()),
-                  static_cast<unsigned long>(plan.rays.size()), radius.value);
+                  static_cast<unsigned long>(plan.rays.size()), radius.value, plan.iris.enabled ? plan.iris.level : -1,
+                  plan.iris.nx, plan.iris.ny, static_cast<unsigned long>(plan.iris.bands.size()));
     std::wstring text = buf;
     auto& last = g_last_diag[video->object->effect_id];
     if (last == text) return;
@@ -750,7 +760,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     deepglow::GlowSettings settings;
     settings.radius = radius.value;
     settings.falloff = falloff.value;
-    settings.mode = glow_mode.value == 1 ? deepglow::GlowMode::Gaussian : deepglow::GlowMode::Exponential;
+    settings.mode = glow_mode.value == 1   ? deepglow::GlowMode::Gaussian
+                    : glow_mode.value == 2 ? deepglow::GlowMode::Iris
+                                           : deepglow::GlowMode::Exponential;
+    settings.iris.blades = static_cast<int>(std::lround(iris_blades.value));
+    settings.iris.roundness = iris_round.value / 100.0;
+    settings.iris.rotation_deg = iris_rotation.value;
     settings.aspect = aspect.value;
     settings.angle_deg = angle.value;
     settings.quality = static_cast<deepglow::Quality>(std::clamp(blur_quality.value, 0, 2));
@@ -915,7 +930,9 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     gp.pmask = pm;
     gp.measure = measure_gpu.value;
     std::wstring error;
-    if (!gpu.prepare(src, gp, error)) {
+    const bool prepared = gpu.prepare(src, gp, error);
+    if (!gpu.notice().empty()) log_error_once(gpu.notice());  // 絞りを指数で代わりに描いた、など (1.5.0)
+    if (!prepared) {
         log_error_once(error);
         return true;
     }

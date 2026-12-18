@@ -56,10 +56,30 @@ static_assert(offsetof(GlowConstants, ray_m) == 528);
 static_assert(offsetof(GlowConstants, shine_a) == 816);
 static_assert(offsetof(GlowConstants, fuse_a) == 912);
 
-bool compile_cs(ID3D11Device* device, const char* entry, ComPtr<ID3D11ComputeShader>& out, std::wstring& error) {
+// iris.hlsl の cbuffer IrisParams と同じ並び (1.5.0)
+struct IrisConstants {
+    int fft[4];
+    int area[4];
+    int flags[4];
+    int rect[4];
+    float shape[4];
+    float phase[4];
+    float energy[4];
+    float wide[4];
+    float ca[4];
+    float band_a[kIrisMaxBands][4];
+    float band_b[kIrisMaxBands][4];
+    float band_d[kIrisMaxBands][4];
+};
+static_assert(sizeof(IrisConstants) == 912);
+static_assert(offsetof(IrisConstants, band_a) == 144);
+constexpr DXGI_FORMAT kFftFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;  // FFT の途中 (複素数 2 つ)
+
+bool compile_cs(ID3D11Device* device, const char* src, const char* file, const char* entry, ComPtr<ID3D11ComputeShader>& out,
+                std::wstring& error) {
     ComPtr<ID3DBlob> blob, errors;
-    const HRESULT hr = D3DCompile(shaders::k_glow, std::strlen(shaders::k_glow), "glow.hlsl", nullptr, nullptr, entry,
-                                  "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+    const HRESULT hr = D3DCompile(src, std::strlen(src), file, nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                                  0, &blob, &errors);
     if (FAILED(hr)) {
         std::wstring msg = hr_text(L"D3DCompile", hr);
         msg += L" (";
@@ -77,6 +97,10 @@ bool compile_cs(ID3D11Device* device, const char* entry, ComPtr<ID3D11ComputeSha
     const HRESULT hc = device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out);
     if (FAILED(hc)) return error = hr_text(L"CreateComputeShader", hc), false;
     return true;
+}
+
+bool compile_cs(ID3D11Device* device, const char* entry, ComPtr<ID3D11ComputeShader>& out, std::wstring& error) {
+    return compile_cs(device, shaders::k_glow, "glow.hlsl", entry, out, error);
 }
 
 void set_size(int out[2], int w, int h) {
@@ -171,6 +195,7 @@ struct Pipeline::LayerRun {
     bool level0_from_canvas = false;  // 変換なしならキャンバスの段 0 を段 0 にする (丸いグローだけのとき)
     PoolTexture** wide = nullptr;  // 広い光 (外側の段だけを足し上げた途中の結果)
     int* wide_level = nullptr;
+    const IrisPlan* iris = nullptr;  // 絞り (1.5.0。丸いグローで使うとき)
     // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲 (null なら分からない = 全体)
     const PixelRect* src_rect = nullptr;
 };
@@ -285,9 +310,13 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         dispatch(ctx, p);
     }
 
+    // 絞り (1.5.0): 段 j までだけ縮め、段 j から外は FFT でまとめて作る
+    const IrisPlan* iris = (run.iris && run.iris->enabled && run.iris->level >= top && run.iris->level < n) ? run.iris : nullptr;
+    const int last = iris ? iris->level : n - 1;
+
     // 縮小 (段は中心に揃えてある。o = 段 i の画素 k に対応する段 i-1 の画素 2k + o のずれ)
     const int down_flags = run.q.down13 ? 2 : 0;
-    for (int i = 1; i < n; ++i) {
+    for (int i = 1; i <= last; ++i) {
         const auto ui = static_cast<size_t>(i);
         lv[ui] = pool_.acquire(pyr.size[ui].width, pyr.size[ui].height, kWorkFormat, error);
         if (!lv[ui]) return nullptr;
@@ -313,7 +342,25 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
     const int wide_at = std::max(top, n - 3);
     PoolTexture* smaller = nullptr;
     PoolTexture* wide_tex = nullptr;
-    for (int i = n - 1; i >= top; --i) {
+    int wide_level = wide_at;
+    int from = n - 1;
+    if (iris) {
+        // 段 j の足し上げ = 段 j 以上の光を FFT でまとめて作ったもの。広い光の段が j 以上なら、その割合を掛けたものを広い光に
+        const int j = iris->level;
+        const bool want_wide = run.wide && wide_at >= j;
+        PoolTexture* wide_iris = nullptr;
+        const PixelRect rect = use_rects ? rects[static_cast<size_t>(j)] : full_rect(pyr.size[static_cast<size_t>(j)]);
+        smaller = run_iris(ctx, layer, *iris, lv[static_cast<size_t>(j)], rect, run,
+                           (want_wide && wide_at > j) ? &wide_iris : nullptr, wide_at, error);
+        if (!smaller) return nullptr;
+        if (lv[static_cast<size_t>(j)] != run.canvas0) TexturePool::release(lv[static_cast<size_t>(j)]);
+        if (want_wide) {
+            wide_tex = wide_at > j ? wide_iris : smaller;
+            wide_level = j;
+        }
+        from = j - 1;
+    }
+    for (int i = from; i >= top; --i) {
         const auto ui = static_cast<size_t>(i);
         PoolTexture* a = lv[ui];
         PoolTexture* acc = pool_.acquire(a->width, a->height, kWorkFormat, error);
@@ -380,9 +427,154 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
     }
     if (run.wide) {
         *run.wide = wide_tex;  // top と同じ段なら結果そのもの
-        if (run.wide_level) *run.wide_level = wide_at;
+        if (run.wide_level) *run.wide_level = wide_level;
     }
     return smaller;
+}
+
+bool Pipeline::ensure_iris(std::wstring& error) {
+    if (cs_iris_kernel_ && cs_iris_source_ && cs_iris_cols_ && cs_iris_multiply_ && cs_iris_output_ && cs_iris_shift_ && cb_iris_)
+        return true;
+    if (iris_failed_) return error = notice_, false;
+    const struct {
+        const char* entry;
+        ComPtr<ID3D11ComputeShader>* out;
+    } list[] = {{"cs_iris_kernel", &cs_iris_kernel_},     {"cs_iris_source", &cs_iris_source_},
+                {"cs_iris_cols", &cs_iris_cols_},         {"cs_iris_multiply", &cs_iris_multiply_},
+                {"cs_iris_output", &cs_iris_output_},     {"cs_iris_shift", &cs_iris_shift_}};
+    for (const auto& e : list) {
+        if (!compile_cs(device_.Get(), shaders::k_iris, "iris.hlsl", e.entry, *e.out, error)) {
+            iris_failed_ = true;
+            notice_ = L"絞りのシェーダを作れないので、指数で描く: " + error;
+            return false;
+        }
+    }
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = sizeof(IrisConstants);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    const HRESULT hr = device_->CreateBuffer(&bd, nullptr, &cb_iris_);
+    if (FAILED(hr)) {
+        iris_failed_ = true;
+        notice_ = L"絞りの定数を作れないので、指数で描く: " + hr_text(L"CreateBuffer(絞り)", hr);
+        return error = notice_, false;
+    }
+    return true;
+}
+
+PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisPlan& ip, PoolTexture* src,
+                                const PixelRect& rect, const LayerRun& run, PoolTexture** wide_out, int wide_at,
+                                std::wstring& error) {
+    const int j = ip.level;
+    if (!src || src->width != ip.size.width || src->height != ip.size.height) return error = L"絞り: 段の大きさが計画と合わない", nullptr;
+    IrisConstants c{};
+    c.fft[0] = ip.nx;
+    c.fft[1] = ip.ny;
+    c.fft[2] = ip.log2x;
+    c.fft[3] = ip.log2y;
+    c.area[0] = ip.size.width;
+    c.area[1] = ip.size.height;
+    c.area[2] = ip.extent;
+    const int nb = std::min(static_cast<int>(ip.bands.size()), kIrisMaxBands);
+    c.area[3] = nb;
+    // S16: 段 0 がキャンバスの段 0 そのもののときは、光の元の周りしか書いていない。その外は読まずに 0
+    const PixelRect r = expand_rect(rect, 0, ip.size);  // 段 j の中に切り詰める
+    c.rect[0] = r.x0;
+    c.rect[1] = r.y0;
+    c.rect[2] = r.x1;
+    c.rect[3] = r.y1;
+    c.shape[0] = ip.sector;
+    c.shape[1] = ip.apothem;
+    c.shape[2] = ip.shape_scale;
+    c.shape[3] = ip.roundness;
+    c.phase[0] = ip.phase;
+    for (int k = 0; k < 3; ++k) c.energy[k] = ip.energy[static_cast<size_t>(k)];
+    if (wide_out) {
+        const auto ws = iris_wide_scale(ip, wide_at);
+        for (int k = 0; k < 3; ++k) c.wide[k] = ws[static_cast<size_t>(k)];
+    }
+    for (int b = 0; b < nb; ++b) {
+        const IrisBand& band = ip.bands[static_cast<size_t>(b)];
+        c.band_a[b][0] = band.rho0;
+        for (int k = 0; k < 3; ++k) {
+            c.band_b[b][k] = band.inv_rho1_sq[k];
+            c.band_d[b][k] = band.density[k];
+        }
+    }
+    auto go = [&](ID3D11ComputeShader* cs, PoolTexture* t0, PoolTexture* t1, PoolTexture* u0, PoolTexture* u1, int gx, int gy) {
+        ctx->UpdateSubresource(cb_iris_.Get(), 0, nullptr, &c, 0, 0);
+        ctx->CSSetShader(cs, nullptr, 0);
+        ID3D11Buffer* cb = cb_iris_.Get();
+        ctx->CSSetConstantBuffers(0, 1, &cb);
+        ID3D11SamplerState* smp = lin_border_.Get();
+        ctx->CSSetSamplers(0, 1, &smp);
+        ID3D11ShaderResourceView* srv[2] = {t0 ? t0->srv.Get() : nullptr, t1 ? t1->srv.Get() : nullptr};
+        ID3D11UnorderedAccessView* uav[2] = {u0 ? u0->uav.Get() : nullptr, u1 ? u1->uav.Get() : nullptr};
+        ctx->CSSetShaderResources(0, 2, srv);
+        ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
+        ctx->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), 1);
+        ID3D11ShaderResourceView* no_srv[2] = {};
+        ID3D11UnorderedAccessView* no_uav[2] = {};
+        ctx->CSSetShaderResources(0, 2, no_srv);
+        ctx->CSSetUnorderedAccessViews(0, 2, no_uav, nullptr);
+    };
+    PoolTexture* a = pool_.acquire(ip.nx, ip.ny, kFftFormat, error);
+    if (!a) return nullptr;
+    PoolTexture* kf = pool_.acquire(ip.nx, ip.ny, kFftFormat, error);
+    if (!kf) return nullptr;
+    go(cs_iris_kernel_.Get(), nullptr, nullptr, a, nullptr, ip.ny, 1);  // 核: 行
+    go(cs_iris_cols_.Get(), a, nullptr, kf, nullptr, ip.nx, 1);         // 核: 列
+    go(cs_iris_source_.Get(), src, nullptr, a, nullptr, ip.ny, 1);      // 画像: 行
+    PoolTexture* sf = pool_.acquire(ip.nx, ip.ny, kFftFormat, error);
+    if (!sf) return nullptr;
+    go(cs_iris_cols_.Get(), a, nullptr, sf, nullptr, ip.nx, 1);         // 画像: 列
+    go(cs_iris_multiply_.Get(), sf, kf, a, nullptr, ip.nx, 1);          // 掛けて列の逆 FFT
+    TexturePool::release(sf);
+    TexturePool::release(kf);
+
+    // 色収差 (ずらし): 帯の段の位置を光の量で平均したずれ幅で、R と B を読む位置をずらす (cs_upcombine と同じ向き)
+    const float pos_r = ip.mean_pos[0], pos_b = ip.mean_pos[2];
+    const bool shift = run.ca.enabled && (pos_r > 0.0f || pos_b > 0.0f);
+    PoolTexture* out = pool_.acquire(ip.size.width, ip.size.height, kWorkFormat, error);
+    if (!out) return nullptr;
+    PoolTexture* wide = nullptr;
+    if (wide_out) {
+        wide = pool_.acquire(ip.size.width, ip.size.height, kWorkFormat, error);
+        if (!wide) return nullptr;
+    }
+    c.flags[0] = (wide && !shift) ? 1 : 0;
+    go(cs_iris_output_.Get(), a, nullptr, out, shift ? nullptr : wide, ip.size.height, 1);  // 行の逆 FFT
+    TexturePool::release(a);
+    if (shift) {
+        PoolTexture* moved = pool_.acquire(ip.size.width, ip.size.height, kWorkFormat, error);
+        if (!moved) return nullptr;
+        c.flags[0] = (wide ? 1 : 0) | (run.ca.parallel ? 2 : 0);
+        const Pyramid& pyr = layer.pyramid;
+        if (run.ca.parallel) {
+            const float* m = layer.warp.a;
+            const float k = std::ldexp(1.0f, -j);
+            const float du = k * (m[0] * run.ca.dx + m[1] * run.ca.dy) / static_cast<float>(ip.size.width);
+            const float dv = k * (m[2] * run.ca.dx + m[3] * run.ca.dy) / static_cast<float>(ip.size.height);
+            c.ca[0] = pos_r * du;
+            c.ca[1] = pos_r * dv;
+            c.ca[2] = pos_b * du;
+            c.ca[3] = pos_b * dv;
+        } else {
+            float mm[4];
+            level_uv_map(pyr, j, mm);
+            c.ca[0] = pos_r * run.ca.radial;
+            c.ca[1] = pos_b * run.ca.radial;
+            c.ca[2] = static_cast<float>(pyr.cx[0]) * mm[0] + mm[2];  // 段 j でのキャンバス中心の uv
+            c.ca[3] = static_cast<float>(pyr.cy[0]) * mm[1] + mm[3];
+        }
+        go(cs_iris_shift_.Get(), out, nullptr, moved, wide, dispatch_count(ip.size.width, kGroup),
+           dispatch_count(ip.size.height, kGroup));
+        TexturePool::release(out);
+        out = moved;
+    }
+    if (wide_out) *wide_out = wide;
+    timer_.mark(ctx, L"絞り (FFT)");
+    return out;
 }
 
 bool Pipeline::make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what,
@@ -525,6 +717,11 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         if (any_light && !plan.main.empty()) {
             LayerRun m = run;
             m.stop_level = plan.fuse_level0 ? 1 : 0;
+            if (plan.iris.enabled) {
+                // 絞り (1.5.0): シェーダを作れなければ、指数 (段と重みは同じ) で描く
+                std::wstring iris_error;
+                if (ensure_iris(iris_error)) m.iris = &plan.iris;
+            }
             m.level0_from_canvas = share0;
             m.wide = &wide_;
             m.wide_level = &wide_level_;

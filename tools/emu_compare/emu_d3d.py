@@ -214,7 +214,10 @@ class Emu:
             return 1
         def d3dcompile():
             entry = e.cstr(e.arg(5)).decode()
-            e.hlsl = bytes(e.mu.mem_read(e.arg(0), e.arg(1)))  # replay.py で同じシェーダの文を使う
+            src = bytes(e.mu.mem_read(e.arg(0), e.arg(1)))  # replay.py で同じシェーダの文を使う
+            if b'cs_prefilter' in src: e.hlsl = src  # glow.hlsl (1.5.0 から iris.hlsl もある)
+            if not hasattr(e, 'entry_src'): e.entry_src = {}
+            e.entry_src[entry] = src
             ppcode = e.arg(9)
             blob = e.new_obj('blob', {'entry': entry, 'buf': e.new_cstr('CS:' + entry), 'size': len(entry) + 4})
             e.w64(ppcode, blob)

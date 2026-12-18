@@ -6,6 +6,8 @@
 //   指数 (物理的) : 段 i の重み w_i ∝ 2^(i(2 - p)) で、和は 1 / r^p で減衰する光。p = 2 (逆二乗) なら全段同じ重み。
 //                   最後の段は半径の端数に合わせて薄くし、半径を動かしても段の切り替わりで飛ばない。
 //   ガウス        : σ = 半径/2 の 1 つのガウス。隣り合う 2 段を端数で混ぜる (光の総量は元画像と同じ)。
+//   絞り (1.5.0)  : 段と重みは指数と同じ。外側の段 (段 j 以上) は、ガウスの代わりに絞りの形 (多角形) の光にする。
+//                   段 j の画像を、絞りの形の光 (核) と FFT でたたみ込む (IrisPlan)。段 j より内側は指数と同じガウス
 //
 // 光の層 (S3.1): 丸いグロー (main) と、アナモルフィックの筋 (streak) の 2 つ。どちらも次の「作業空間」で作る。
 //   作業空間は、角度 θ に回した軸ごとに縮めた空間 (縮める率 s ≤ 1)。縮めた方向ほど光が長く伸びる。
@@ -23,7 +25,7 @@
 
 namespace deepglow {
 
-enum class GlowMode { Exponential = 0, Gaussian = 1 };
+enum class GlowMode { Exponential = 0, Gaussian = 1, Iris = 2 };
 enum class Quality { Low = 0, Standard = 1, High = 2 };
 
 struct QualityParams {
@@ -103,6 +105,13 @@ struct TintSettings {
     double strength = 1.0;                 // 0〜1 (0 = ティントなし)
 };
 
+// 絞り (アイリス。1.5.0): 丸いグローの外側の段を、レンズの絞りの形の光にする
+struct IrisSettings {
+    int blades = 6;             // 羽根の数 (3〜16。多角形の角の数)
+    double roundness = 0.0;     // 丸み 0〜1 (1 = 円)
+    double rotation_deg = 0.0;  // 回転 (度。1 つ目の角は真上、正で時計回り)
+};
+
 struct GlowSettings {
     double radius = 100.0;  // 半径 (px)。いちばん外側の段のぼけ幅が半径の 1/2
     double falloff = 2.0;   // 減衰 p (指数のみ。2 = 逆二乗)
@@ -121,6 +130,7 @@ struct GlowSettings {
     double ca_radius = 0.0;
     TintSettings tint;      // ティント (S5)
     bool view_input = false;  // 表示 = グローの入力 (段 0 を合成で作らない)
+    IrisSettings iris;      // 絞り (mode == Iris のとき。1.5.0)
 };
 
 // キャンバス → 作業空間の変換と、作業空間を作るときの読み取り方
@@ -150,8 +160,51 @@ struct GlowLayer {
     // マルチカラーの色と、色収差 (ずらし) のずれ幅 (芯はずらさず外側ほど大きく) に使う
     std::vector<float> level_pos;
     Pyramid pyramid;             // 段の大きさ・中心合わせ (S8)
+    // 1.5.0 (絞り): いちばん外側の段の σ (作業空間の px)。R/G/B は半径倍率を掛けたもの。段数の上限 (大きさで決まる)
+    double target = 0.0;
+    std::array<double, 3> channel_target{0.0, 0.0, 0.0};
+    int by_size = 0;
     bool empty() const { return weights_rgb.empty(); }
     int levels() const { return static_cast<int>(weights_rgb.size()); }
+};
+
+// 絞り (1.5.0) の計画。段 j (level) の画像を、絞りの形の光 (核) と 2 次元 FFT でたたみ込んで、段 j の足し上げの結果にする。
+//   段 i の光は「大きさ ρ の絞りの形 (面積で割って光の量 1)」を、段の位置 s が i - 0.5 〜 i + 0.5 の間でなめらかに
+//   重ねたもの (ρ(s) = 2 × level_sigma0 × 2^s。ガウスの σ と同じ広がり)。重ねた結果は、絞りの形の物差しで測った距離 r だけの関数
+//     核(r) = Σ帯 密度 × (1 / max(ρ0, r)² - 1 / ρ1²)₊   (密度 = 帯の光の量 / (帯の幅 × π ln 4))
+//   になり、段の境目で光が飛ばない。いちばん外側の段は半径の端数で帯を短くする (半径を動かしても大きさが飛ばない)。
+//   物差しは、多角形 (丸みで円に近づける) を面積 π になるよう縮めたもの (どの形でも光の広がりがほぼ同じ)。
+// FFT は 2 の累乗の大きさ (品質で上限 512 / 1024)。段 j の大きさ + 核の届く範囲が入る段のうち、いちばん細かい段を選ぶ
+inline constexpr int kIrisMaxBands = 16;
+inline constexpr double kIrisSuperRadius = 6.0;  // 核の中心からこの距離 (px) 未満の画素は 4x4 で平均する (シェーダと同じ)
+
+struct IrisBand {
+    int level = 0;              // 段 i
+    float rho0 = 0.0f;          // 帯の内側の絞りの大きさ (段 j の px)
+    float inv_rho1_sq[3] = {};  // 帯の外側の大きさ ρ1 の 1 / ρ1² (R, G, B。外側の段は色ごとに違うことがある)
+    float density[3] = {};      // 光の量 / (帯の幅 × π ln 4)
+    float energy[3] = {};       // 帯の光の量 (= 段の重み weights_rgb)
+    float pos = 0.0f;           // 段の位置 (level_pos)
+};
+
+struct IrisPlan {
+    bool enabled = false;
+    int level = 0;               // FFT をする段 j
+    Size size;                   // 段 j の大きさ
+    int nx = 0, ny = 0;          // FFT の大きさ (2 の累乗)
+    int log2x = 0, log2y = 0;
+    int extent = 0;              // 核の届く範囲 (段 j の px。この外の核は 0)
+    std::vector<IrisBand> bands; // 段 j 以上 (最大 kIrisMaxBands)
+    std::array<float, 3> energy{0.0f, 0.0f, 0.0f};    // 帯の光の量の和 (核の合計をこれに合わせる)
+    std::array<float, 3> mean_pos{0.0f, 0.0f, 0.0f};  // 段の位置の、光の量での平均 (色収差のずらしに使う)
+    // 形: 物差し r = |q| × shape_scale / b(ψ)、b(ψ) = lerp(apothem / cos ψ, 1, roundness)、
+    // ψ = ((角度 - phase) を sector で割った余り) - sector / 2 (1 つ目の角が phase の向き)
+    int blades = 6;
+    float roundness = 0.0f;
+    float sector = 0.0f;         // 2π / 羽根の数
+    float apothem = 1.0f;        // cos(π / 羽根の数)
+    float phase = 0.0f;          // 1 つ目の角の向き (ラジアン。y は下向き)
+    float shape_scale = 1.0f;    // 1 / (面積 π にする外接円の半径)
 };
 
 struct GlowPlan {
@@ -166,6 +219,7 @@ struct GlowPlan {
     bool main_only = false;
     // 丸いグローの段 0 を合成で作る (S14): 丸いグローだけ・縦横比・角度なし・開始段 0・段が kFuseMinLevels 以上
     bool fuse_level0 = false;
+    IrisPlan iris;       // 絞り (1.5.0。種類が絞りで、FFT の大きさに収まるとき enabled)
 };
 
 // can_expand: オブジェクトなら true (余白を付けられる)。フィルタオブジェクトは false
@@ -177,5 +231,24 @@ int shine_margin(Size src, const ShineSettings& s, double amount = 1.0);  // 伸
 
 // 縦横比 (0〜2) → 角度の軸方向と直角方向の広がり (大きい方が 1)
 void aspect_axes(double aspect, double& kx, double& ky);
+
+// 指数の段数 (level_weights と同じ決め方)。real = 半径から求めた実数の段数。
+// fade_band = 最後の段を半径の端数で薄くしている (段数が上限に届いていない、かつ 1 段より多い)
+struct ExpLevels {
+    int levels = 1;
+    double real = 1.0;
+    bool fade_band = false;
+};
+ExpLevels exp_levels(double target, double sigma0, int by_size);
+
+// 絞り (1.5.0)
+int iris_fft_cap(Quality q);                                   // FFT の大きさの上限
+double iris_circumradius(int blades, double roundness);        // 面積 π の形の、中心からいちばん遠い所 (≥ 1)
+double iris_reach(const IrisSettings& s);                      // 光が届く距離 / 半径 (余白に使う)
+IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const QualityParams& q, Quality quality);
+double iris_norm(const IrisPlan& p, double x, double y);       // 絞りの形の物差しで測った距離 (段 j の px)
+std::array<double, 3> iris_kernel_at(const IrisPlan& p, double x, double y);   // 核の値 (1 点)
+std::array<double, 3> iris_kernel_pixel(const IrisPlan& p, int dx, int dy);    // 核の画素の値 (シェーダと同じ平均)
+std::array<float, 3> iris_wide_scale(const IrisPlan& p, int wide_level);       // 段 wide_level 以上の光の割合
 
 }  // namespace deepglow

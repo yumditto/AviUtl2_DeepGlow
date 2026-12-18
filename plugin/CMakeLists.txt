@@ -12,7 +12,7 @@ target_compile_definitions(aviutl2_sdk INTERFACE UNICODE _UNICODE NOMINMAX WIN32
 # シェーダ (.hlsl) は実行時に D3DCompile でコンパイルする (3Dシーンと同じ方式)。
 # ソースを C++ の文字列として埋め込むヘッダを構成時に作る (.hlsl を変えたら再構成される)。
 # 文法は CI の Windows ジョブで fxc にかけて確かめる (.github/workflows/ci.yml)
-set(_shaders glow)
+set(_shaders glow iris)
 set(_shader_header ${CMAKE_CURRENT_BINARY_DIR}/generated/deepglow_shaders.hpp)
 set(_content "#pragma once\n// 自動生成 (plugin/CMakeLists.txt)。編集しないこと\nnamespace deepglow::win::shaders {\n")
 foreach(_name IN LISTS _shaders)

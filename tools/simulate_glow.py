@@ -6,6 +6,8 @@ GPU の無い環境で、明るさの基準 (core の kBaseGain) や半径の対
 
 注意 (1.4.2): この試算は S7 の式 (段を 2^n に揃える前のピラミッドなど) のままで、S8 以降の変更 (段の中心合わせ・
 段 0 の合成・光条・光芒・色空間など) は入っていない。1.4.0 と同じ動きかどうかは tools/emu_compare で確かめる。
+1.5.0 の絞り (アイリス) もここには入っていない。絞りの式 (核の形) は core/src/iris.cpp と iris.hlsl にあり、
+tools/emu_compare/iris_check.py が同じ式を numpy で作り直してシェーダの結果と比べる。見本は iris_samples.py が本物のシェーダで描く。
 使い方: python3 tools/simulate_glow.py 出力.png
 """
 import math

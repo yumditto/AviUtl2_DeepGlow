@@ -19,10 +19,19 @@ def _norm_log(lines):
             s = head + '書けなかった: ' + ' / '.join(sorted(tail.split(' / ')))
         out.append(s)
     return out
+def _drop_new(calls, log):
+    # NEW で足した項目 (LUMINA_NEW_ITEMS) の読み書きは除き、ログの「N 項目」もその分を引いて比べる (1.5.0)
+    if not NEW_ITEMS: return calls, log
+    import re
+    n_new = len({c[1] for c in calls if c[0] == 'set' and c[1] in NEW_ITEMS})
+    kept = [c for c in calls if c[1] not in NEW_ITEMS]
+    fix = lambda l: re.sub(r'(\(|: )(\d+) 項目', lambda m: f'{m.group(1)}{int(m.group(2)) - n_new} 項目', str(l), count=1)
+    return kept, [fix(l) for l in log]
 def press2(n, hv):
     hb = dict(hv)
     if hb.get('プリセット::種類') in A2B: hb['プリセット::種類'] = A2B[hb['プリセット::種類']]
     ca, la = P.a.press(n, hv); cb, lb = P.b.press(n, hb)
+    cb, lb = _drop_new(cb, lb)
     if not SAME_ORDER:
         ca, cb = sorted(ca, key=repr), sorted(cb, key=repr)
     la, lb = (la, lb) if SAME_ORDER and not B2A else (_norm_log(la), _norm_log(lb))

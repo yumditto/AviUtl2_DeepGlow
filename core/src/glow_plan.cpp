@@ -99,6 +99,20 @@ int shine_margin(Size src, const ShineSettings& s, double amount) {
     return want >= kMaxTextureSize ? kMaxTextureSize : static_cast<int>(want);
 }
 
+ExpLevels exp_levels(double target, double sigma0, int by_size) {
+    // level_weights (指数) と同じ決め方
+    ExpLevels e;
+    e.real = std::log2(std::max(target, 1e-9) / sigma0) + 1.0;
+    if (e.real <= 1.0) return e;
+    e.levels = static_cast<int>(std::ceil(e.real - 1e-9));
+    e.fade_band = true;
+    if (e.levels > by_size) {
+        e.levels = by_size;
+        e.fade_band = false;
+    }
+    return e;
+}
+
 void aspect_axes(double aspect, double& kx, double& ky) {
     const double e = std::clamp(std::isfinite(aspect) ? aspect : 1.0, 0.0, 2.0) - 1.0;  // -1〜1
     const double k = std::exp2(-kAspectStops * std::fabs(e));
@@ -223,8 +237,11 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
     std::vector<double> wt = level_weights(in, target, q.level_sigma0, by_size);
     std::array<std::vector<double>, 3> wc;
     std::size_t n = wt.size();
+    layer.target = target;
+    layer.by_size = by_size;
     for (int c = 0; c < 3; ++c) {
         const double mult = std::clamp(finite_or(in.rgb_radius[static_cast<std::size_t>(c)], 1.0), 0.0, 8.0);
+        layer.channel_target[static_cast<std::size_t>(c)] = target * mult;
         wc[static_cast<std::size_t>(c)] = level_weights(in, target * mult, q.level_sigma0, by_size);
         n = std::max(n, wc[static_cast<std::size_t>(c)].size());
     }
@@ -285,7 +302,9 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     const double ray_len = rays_on ? radius * std::clamp(finite_or(s.rays.length, 4.0), 0.0, 20.0) : 0.0;
     if (can_expand && s.expand) {
         const double amount = std::clamp(finite_or(s.expand_amount, 1.0), 0.0, 1.0);
-        const int glow = glow_margin(std::max({radius, streak_len, ray_len}), src, kTailFactor * amount);
+        // 絞り (1.5.0): 形によっては光が 半径 × kTailFactor より遠くまで届くので、その分を足す (他の種類は今までどおり)
+        const double glow_r = s.mode == GlowMode::Iris ? radius * std::max(1.0, iris_reach(s.iris) / kTailFactor) : radius;
+        const int glow = glow_margin(std::max({glow_r, streak_len, ray_len}), src, kTailFactor * amount);
         const int shine = shine_margin(src, s.shine, amount);  // 広げる量を掛けてから切り上げる (1.4.0 と同じ)
         plan.margin = clamp_margin(std::max(glow, shine), src);
     }
@@ -308,6 +327,7 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     }
     main.tint = &s.tint;
     plan.main = build_layer(main, plan.canvas, plan.quality);
+    if (s.mode == GlowMode::Iris && !plan.main.empty()) plan.iris = make_iris_plan(plan.main, s.iris, plan.quality, s.quality);
 
     if (streak_on && streak_len > 0.0) {
         LayerInput st;
@@ -339,8 +359,9 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     }
     // 丸いグローの段 0 を合成で作る (S14): 丸いグローだけのとき (筋・光条・「グローの入力」の表示がない) に限る
     plan.main_only = plan.streak.empty() && plan.rays.empty() && !s.view_input;
+    // 絞りの FFT を段 0 でするときは、段 0 を合成で作れない (段 0 の光は FFT の結果)
     plan.fuse_level0 = plan.main_only && !plan.main.empty() && !plan.main.warp.stretched && plan.main.start_level == 0 &&
-                       plan.main.levels() >= kFuseMinLevels;
+                       plan.main.levels() >= kFuseMinLevels && !(plan.iris.enabled && plan.iris.level == 0);
     return plan;
 }
 

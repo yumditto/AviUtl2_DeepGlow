@@ -1,0 +1,80 @@
+"""1.5.0 の絞り (アイリス) の見本画像を、本物のシェーダ (.auf2 の中の HLSL) を疑似 GPU (lavapipe) で動かして作る。
+
+使い方: LUMINA_NEW=... python3 iris_samples.py 出力.png
+上から: 指数 (今までの見た目) / 絞り 6 枚 / 絞り 5 枚・回転 18° / 絞り 8 枚・丸み 50% / 絞り 3 枚 / 絞り 6 枚 + 色収差 (平行)。
+左は光の点 (ボケのように形が見える)、右は文字のような線 (形はやわらかく出る)。
+"""
+import os, sys
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from emu_d3d import Emu
+import replay
+
+NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminaGlow.auf2')
+W, H = 480, 270
+EXPOSURE = float(os.environ.get('IRIS_EXPOSURE', '3.5'))
+FONT = '/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf'
+
+
+def scene(kind):
+    def content(role, w, h):
+        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        rgb = np.zeros((h, w, 3), np.float32)
+        a = np.zeros((h, w), np.float32)
+        if kind == 'points':
+            pts = [(0.18, 0.30, (1.0, 1.0, 1.0)), (0.50, 0.55, (1.0, 0.75, 0.35)), (0.80, 0.28, (0.45, 0.75, 1.0)),
+                   (0.30, 0.78, (1.0, 0.45, 0.6)), (0.72, 0.80, (0.7, 1.0, 0.6))]
+            for px, py, col in pts:
+                m = np.clip(4.5 - np.hypot(x - px * w, y - py * h), 0, 1)
+                rgb = rgb * (1 - m[..., None]) + np.array(col, np.float32) * m[..., None]
+                a = np.maximum(a, m)
+        else:
+            img = Image.new('L', (w, h), 0)
+            ImageDraw.Draw(img).text((w * 0.5, h * 0.5), '光', font=ImageFont.truetype(FONT, int(h * 0.42)), fill=255, anchor='mm')
+            m = np.asarray(img, np.float32) / 255.0
+            rgb = rgb * (1 - m[..., None]) + np.array((0.55, 0.85, 1.0), np.float32) * m[..., None]
+            a = np.maximum(a, m)
+        if role != 'src':
+            return np.zeros((h, w, 4), np.float16)
+        return np.concatenate([rgb * a[..., None], a[..., None]], -1).astype(np.float16)
+    return content
+
+
+ROWS = [
+    ('指数 (今まで)', {'グロー::種類': 0}),
+    ('絞り 6 枚', {'グロー::種類': 2}),
+    ('絞り 5 枚・回転 18°', {'グロー::種類': 2, '絞り::羽根の数': 5.0, '絞り::回転': 18.0}),
+    ('絞り 8 枚・丸み 50%', {'グロー::種類': 2, '絞り::羽根の数': 8.0, '絞り::丸み': 50.0}),
+    ('絞り 3 枚', {'グロー::種類': 2, '絞り::羽根の数': 3.0}),
+    ('絞り 6 枚・色収差 (平行)', {'グロー::種類': 2, '色収差': 3, '色収差のずれ': 6.0, '色収差の角度': 0.0}),
+]
+
+
+def to8(img):
+    return (np.clip(img[..., :3], 0, 1) * 255 + 0.5).astype(np.uint8)
+
+
+def main(out):
+    e = Emu(NEW)
+    e.init()
+    base = {'半径': 110.0, '露出': EXPOSURE, '減衰': 2.0}
+    label_w = 170
+    sheet = Image.new('RGB', (label_w + 2 * W + 10, len(ROWS) * (H + 8)), (24, 24, 24))
+    d = ImageDraw.Draw(sheet)
+    font = ImageFont.truetype(FONT, 18)
+    for r, (name, s) in enumerate(ROWS):
+        for c, kind in enumerate(('points', 'text')):
+            e.tracing = True
+            e.trace = []
+            e.run_frame(dict(base, **s), w=W, h=H, is_filter=True)
+            img = replay.replay(e, content=scene(kind))
+            assert np.isfinite(img).all()
+            sheet.paste(Image.fromarray(to8(img)), (label_w + c * (W + 10), r * (H + 8)))
+        d.text((10, r * (H + 8) + H // 2), name, font=font, fill=(235, 235, 235), anchor='lm')
+        print(name, 'done', flush=True)
+    sheet.save(out)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1] if len(sys.argv) > 1 else '/tmp/iris_samples.png')
