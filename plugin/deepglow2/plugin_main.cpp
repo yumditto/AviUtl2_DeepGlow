@@ -11,7 +11,7 @@
 //  1.4.3 は見た目を変えない軽量化: 光の元が 0 の所 (オブジェクトの余白など) は読まずに 0 を書く。
 //  出力は 1.4.0 と画素まで同じ (tools/emu_compare/pixels.py で確認)。
 //  1.4.4 は、スライダーで大きさが変わるたびに作業用テクスチャが溜まって GPU のメモリがあふれるのを直した版 (S17)。
-//  1.4.5 は、グループの並びとプリセットの名前を変えた版 (S18。設定名・値・計算は同じ)。1.4.6 はプリセットの名前をひらがな混じりに
+//  1.4.5 は、グループの並びとプリセットの名前を変えた版 (S18。設定名・値・計算は同じ)。1.4.6 はプリセットの名前をひらがな混じりに、1.4.7 は元の意味のカタカナ英語に
 //  (float の丸め方まで。式の順番を変えるときは emu_compare で確かめること)。
 //----------------------------------------------------------------------------------
 #include <d3d11.h>
@@ -40,7 +40,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.4.6"
+#define DG_VERSION L"1.4.7"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -76,7 +76,7 @@ constexpr wchar_t kImageFilter[] =
 auto group_preset = FILTER_ITEM_GROUP(L"プリセット", false);
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
-// 選択肢の名前は core の presets() の名前 (1.4.5・1.4.6 で短い日本語に変更。値 0〜10 は同じ)
+// 選択肢の名前は core の presets() の名前 (1.4.5〜1.4.7 で変更。値 0〜10 は同じ)
 FILTER_ITEM_SELECT::ITEM* preset_kind_list = [] {
     static std::vector<FILTER_ITEM_SELECT::ITEM> list;
     const auto& p = deepglow::presets();
