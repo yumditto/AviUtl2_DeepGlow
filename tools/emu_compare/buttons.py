@@ -2,6 +2,31 @@ import os, sys, random, json; sys.path.insert(0, os.path.dirname(os.path.abspath
 from compare import *
 P = Pair(); A = P.a
 P.a.alias_text = P.b.alias_text = '[Object]\r\nlayer=1\r\n\r\n[Object.1]\r\neffect.name=Lumina Glow\r\n半径=100.0'
+# 1.4.5 でグループの並びとプリセットの名前を変えた。そのときは、書く順番は問わず (同じ値を書けばよい)、
+# プリセットの名前は値 (0〜10) で対応させて比べる
+SAME_ORDER = [n for t, n, g, it in P.a._raw_items()] == [n for t, n, g, it in P.b._raw_items()]
+_oa = dict((v, n) for n, v in P.a.select_options('プリセット::種類')) if 'プリセット::種類' in P.a.items else {}
+_ob = dict((v, n) for n, v in P.b.select_options('プリセット::種類')) if 'プリセット::種類' in P.b.items else {}
+A2B = {_oa[v]: _ob[v] for v in _oa if v in _ob and _oa[v] != _ob[v]}
+B2A = {b: a for a, b in A2B.items()}
+def _norm_log(lines):
+    out = []
+    for l in lines:
+        s = str(l)
+        for b, a in B2A.items(): s = s.replace('「' + b + '」', '「' + a + '」')
+        if '書けなかった: ' in s:
+            head, tail = s.split('書けなかった: ', 1)
+            s = head + '書けなかった: ' + ' / '.join(sorted(tail.split(' / ')))
+        out.append(s)
+    return out
+def press2(n, hv):
+    hb = dict(hv)
+    if hb.get('プリセット::種類') in A2B: hb['プリセット::種類'] = A2B[hb['プリセット::種類']]
+    ca, la = P.a.press(n, hv); cb, lb = P.b.press(n, hb)
+    if not SAME_ORDER:
+        ca, cb = sorted(ca, key=repr), sorted(cb, key=repr)
+    la, lb = (la, lb) if SAME_ORDER and not B2A else (_norm_log(la), _norm_log(lb))
+    return ca, la, cb, lb
 def dec(step):
     s = ('%.6f' % step).rstrip('0')
     return len(s.split('.')[1]) if '.' in s else 0
@@ -36,7 +61,7 @@ for variant in (0, 1):
     for rnd in (False, True, True):
         for preset in range(11):
             hv = host_values(variant, rng, preset=preset, randomize=rnd)
-            ca, la = P.a.press('プリセット::適用', hv); cb, lb = P.b.press('プリセット::適用', hv)
+            ca, la, cb, lb = press2('プリセット::適用', hv)
             total += 1
             if ca != cb or la != lb:
                 bad += 1
@@ -46,7 +71,7 @@ for variant in (0, 1):
         for n, g in buttons:
             if n in ('プリセット::適用',): continue
             hv = host_values(variant, rng, randomize=rnd)
-            ca, la = P.a.press(n, hv); cb, lb = P.b.press(n, hv)
+            ca, la, cb, lb = press2(n, hv)
             total += 1
             if ca != cb or la != lb:
                 bad += 1
@@ -80,7 +105,7 @@ for n_case in range(400):
     P.a.fail_keys = fails; P.b.fail_keys = fails
     if rng.random() < 0.2:
         iv = rng.randint(0, 10); P.a.set_item('プリセット::種類', iv); P.b.set_item('プリセット::種類', iv)
-    ca, la = P.a.press(btn, hv); cb, lb = P.b.press(btn, hv)
+    ca, la, cb, lb = press2(btn, hv)
     P.a.fail_keys = set(); P.b.fail_keys = set()
     total += 1
     if ca != cb or la != lb:

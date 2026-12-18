@@ -19,6 +19,24 @@ TEST_CASE("presets: 11 種類、1 つ目は標準で空、同じキーを 2 回�
     CHECK(preset_reset_items().size() == 5);
 }
 
+TEST_CASE("presets: 名前は短い日本語 (1.4.5)。選択肢の値 0〜10 の並びは 1.4.0 と同じ") {
+    const std::vector<std::wstring> expect = {L"標準", L"ほのか", L"彩光", L"煌めき", L"焔", L"蒼の一閃",
+                                              L"桜霞", L"虹彩", L"銀幕", L"綺羅星", L"後光"};
+    const auto& p = presets();
+    CHECK(p.size() == expect.size());
+    std::set<std::wstring> seen;
+    for (std::size_t i = 0; i < p.size() && i < expect.size(); ++i) {
+        CHECK(p[i].name == expect[i]);
+        CHECK(seen.insert(p[i].name).second);
+    }
+    // 値は 1.4.0 と同じ (例: 3 番は しきい値 0.75、9 番は 光条 8 本)
+    bool th = false, rays = false;
+    for (const auto& v : p[3].values) th = th || (std::wstring(v.key) == L"しきい値" && std::wstring(v.value) == L"0.75");
+    for (const auto& v : p[9].values) rays = rays || (std::wstring(v.key) == L"光条::本数" && std::wstring(v.value) == L"8 本");
+    CHECK(th);
+    CHECK(rays);
+}
+
 TEST_CASE("値の書き方: 今の値の桁数に合わせる") {
     CHECK(decimals_of("100.00") == 2);
     CHECK(decimals_of("3") == 0);

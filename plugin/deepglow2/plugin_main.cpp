@@ -10,7 +10,8 @@
 //  疑似 GPU で動かして比べ (tools/emu_compare)、GPU に渡す数値が 1.4.0 とビット単位で同じになるようにしてある。
 //  1.4.3 は見た目を変えない軽量化: 光の元が 0 の所 (オブジェクトの余白など) は読まずに 0 を書く。
 //  出力は 1.4.0 と画素まで同じ (tools/emu_compare/pixels.py で確認)。
-//  1.4.4 は、スライダーで大きさが変わるたびに作業用テクスチャが溜まって GPU のメモリがあふれるのを直した版 (S17)
+//  1.4.4 は、スライダーで大きさが変わるたびに作業用テクスチャが溜まって GPU のメモリがあふれるのを直した版 (S17)。
+//  1.4.5 は、グループの並びとプリセットの名前を変えた版 (S18。設定名・値・計算は同じ)
 //  (float の丸め方まで。式の順番を変えるときは emu_compare で確かめること)。
 //----------------------------------------------------------------------------------
 #include <d3d11.h>
@@ -39,7 +40,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.4.4"
+#define DG_VERSION L"1.4.5"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -61,7 +62,7 @@ void reset_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWS
 
 //---------------------------------------------------------------------
 //  設定項目 (名前は保存に使われるので、出した後は変えない)。
-//  1.4.0 の配布物から取り出した並び・名前・範囲・初期値・非表示条件と同じ。
+//  1.4.0 の配布物から取り出した名前・範囲・初期値・非表示条件と同じ。グループの並びは 1.4.5 で変えた (items の上の注記)。
 //  「キー::表示名」と書くと画面には表示名だけが出る (S12)
 //---------------------------------------------------------------------
 enum View { kFinal = 0, kGlowOnly = 1, kGlowInput = 2 };
@@ -75,7 +76,14 @@ constexpr wchar_t kImageFilter[] =
 auto group_preset = FILTER_ITEM_GROUP(L"プリセット", false);
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
-FILTER_ITEM_SELECT::ITEM preset_kind_list[] = {{L"標準 (初期値)", 0}, {L"やわらかい光", 1}, {L"ネオン", 2}, {L"明るい所だけ光る", 3}, {L"炎", 4}, {L"アナモルフィック (青い筋)", 5}, {L"夢のような", 6}, {L"レンズの色収差", 7}, {L"シネマ", 8}, {L"キラキラ (光条)", 9}, {L"後光 (光芒)", 10}, {nullptr, 0}};
+// 選択肢の名前は core の presets() の名前 (1.4.5 で短い日本語に変更。値 0〜10 は同じ)
+FILTER_ITEM_SELECT::ITEM* preset_kind_list = [] {
+    static std::vector<FILTER_ITEM_SELECT::ITEM> list;
+    const auto& p = deepglow::presets();
+    for (std::size_t i = 0; i < p.size(); ++i) list.push_back({p[i].name, static_cast<int>(i)});
+    list.push_back({nullptr, 0});
+    return list.data();
+}();
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
 auto preset_kind = FILTER_ITEM_SELECT(L"プリセット::種類", 0, preset_kind_list);
@@ -359,33 +367,41 @@ auto measure_gpu = FILTER_ITEM_CHECK(L"GPU時間計測", false);
 auto dump_settings = FILTER_ITEM_BUTTON(L"設定をログに出す", dump_settings_cb);
 #endif
 
+// グループの並び (1.4.5 で変更): プリセット・グロー・入力・スタイル・画像ベースグロー・ちらつき・瞬き・アナモルフィック・
+// レンズダート・光条・光芒・位置マスク・色空間・品質・出力・診断。値は名前で保存されるので、並びを変えても前の場面は開ける
 void* items[] = {
-    DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_BUTTON(&preset_apply) &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b,
-    &exposure, &reveal_amount, &falloff, &blend_mode, &hide_1, DG_BUTTON(&reset_glow) &group_input, &threshold_mode,
-    &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref, &mask_layer, &mask_pos, &mask_invert,
-    &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input) &group_style, &aspect, &angle, &ca_mode, &ca_strength,
-    &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8, &tint_mode, &tint_color, &hide_9, &tint_inner, &tint_middle,
-    &tint_outer, &tint_middle_pos, &hide_10, &hide_11, &hide_12, &hide_13, &tint_strength, &hide_14, DG_BUTTON(&reset_style)
+    DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_BUTTON(&preset_apply)
+    &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
+    &blend_mode, &hide_1, DG_BUTTON(&reset_glow)
+    &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref,
+    &mask_layer, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input)
+    &group_style, &aspect, &angle, &ca_mode, &ca_strength, &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8,
+    &tint_mode, &tint_color, &hide_9, &tint_inner, &tint_middle, &tint_outer, &tint_middle_pos, &hide_10, &hide_11,
+    &hide_12, &hide_13, &tint_strength, &hide_14, DG_BUTTON(&reset_style)
+    &group_ibg, &ibg_source, &ibg_file, &ibg_ref, &ibg_layer, &ibg_pos, &ibg_scale, &ibg_mix, &edge_width,
+    &edge_pos, &hide_48, &hide_49, &hide_50, &hide_51, &hide_52, &hide_53, &hide_54, &hide_55, DG_BUTTON(&reset_ibg)
+    &group_flicker, &flicker_type, &flicker_strength, &flicker_speed, &flicker_seed, &flicker_source,
+    &flicker_per_object, &hide_62, &hide_63, &hide_64, &hide_65, &hide_66, DG_BUTTON(&reset_flicker)
+    &group_twinkle, &twinkle_cell, &twinkle_seed, DG_BUTTON(&reset_twinkle)
     &group_streak, &streak_on, &streak_strength, &streak_length, &streak_thickness, &streak_angle, &streak_color,
     &streak_threshold, &streak_twinkle, &streak_twinkle_speed, &hide_15, &hide_16, &hide_17, &hide_18, &hide_19,
-    &hide_20, &hide_21, &hide_22, DG_BUTTON(&reset_streak) &group_rays, &rays_on, &rays_count, &rays_strength, &rays_length,
-    &rays_thickness, &rays_falloff, &rays_angle, &rays_short, &rays_color, &rays_threshold, &hide_23, &hide_24,
-    &hide_25, &hide_26, &hide_27, &hide_28, &hide_29, &hide_30, &hide_31, &rays_twinkle, &rays_twinkle_speed,
-    &hide_32, &hide_33, DG_BUTTON(&reset_rays) &group_shine, &shine_on, &shine_strength, &shine_length, &shine_decay, &shine_x,
-    &shine_y, &shine_color, &shine_threshold, &shine_mura, &shine_mura_count, &shine_mura_speed, &shine_seed,
-    &hide_34, &hide_35, &hide_36, &hide_37, &hide_38, &hide_39, &hide_40, &hide_41, &hide_42, &hide_43, &hide_44,
-    DG_BUTTON(&reset_shine) &group_quality, &blur_quality, &downsample, &upscale, &expand, &hide_45, &expand_amount, &hide_46,
-    &hide_47, DG_BUTTON(&reset_quality) &group_ibg, &ibg_source, &ibg_file, &ibg_ref, &ibg_layer, &ibg_pos, &ibg_scale,
-    &ibg_mix, &edge_width, &edge_pos, &hide_48, &hide_49, &hide_50, &hide_51, &hide_52, &hide_53, &hide_54, &hide_55,
-    DG_BUTTON(&reset_ibg) &group_dirt, &dirt_mode, &dirt_file, &dirt_strength, &dirt_scale, &dirt_seed, &dirt_twinkle,
-    &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59, &hide_60, &hide_61, DG_BUTTON(&reset_dirt) &group_flicker,
-    &flicker_type, &flicker_strength, &flicker_speed, &flicker_seed, &flicker_source, &flicker_per_object, &hide_62,
-    &hide_63, &hide_64, &hide_65, &hide_66, DG_BUTTON(&reset_flicker) &group_twinkle, &twinkle_cell, &twinkle_seed,
-    DG_BUTTON(&reset_twinkle) &group_pmask, &pmask_shape, &pmask_target, &pmask_x, &pmask_y, &pmask_w, &pmask_h, &pmask_angle,
-    &pmask_blur, &pmask_strength, &pmask_invert, &hide_67, &hide_68, &hide_69, &hide_70, &hide_71, &hide_72,
-    &hide_73, &hide_74, &hide_75, DG_BUTTON(&reset_pmask) &group_output, &view, &source_opacity, &light_range, &unmult,
-    &tonemap, &dither, DG_BUTTON(&reset_output) &group_cs, &cs_input, &cs_work, &hide_76, DG_BUTTON(&reset_cs) &group_diag, &diag_log,
-    &measure_gpu, DG_BUTTON(&dump_settings) nullptr};
+    &hide_20, &hide_21, &hide_22, DG_BUTTON(&reset_streak)
+    &group_dirt, &dirt_mode, &dirt_file, &dirt_strength, &dirt_scale, &dirt_seed, &dirt_twinkle,
+    &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59, &hide_60, &hide_61, DG_BUTTON(&reset_dirt)
+    &group_rays, &rays_on, &rays_count, &rays_strength, &rays_length, &rays_thickness, &rays_falloff, &rays_angle,
+    &rays_short, &rays_color, &rays_threshold, &hide_23, &hide_24, &hide_25, &hide_26, &hide_27, &hide_28, &hide_29,
+    &hide_30, &hide_31, &rays_twinkle, &rays_twinkle_speed, &hide_32, &hide_33, DG_BUTTON(&reset_rays)
+    &group_shine, &shine_on, &shine_strength, &shine_length, &shine_decay, &shine_x, &shine_y, &shine_color,
+    &shine_threshold, &shine_mura, &shine_mura_count, &shine_mura_speed, &shine_seed, &hide_34, &hide_35, &hide_36,
+    &hide_37, &hide_38, &hide_39, &hide_40, &hide_41, &hide_42, &hide_43, &hide_44, DG_BUTTON(&reset_shine)
+    &group_pmask, &pmask_shape, &pmask_target, &pmask_x, &pmask_y, &pmask_w, &pmask_h, &pmask_angle, &pmask_blur,
+    &pmask_strength, &pmask_invert, &hide_67, &hide_68, &hide_69, &hide_70, &hide_71, &hide_72, &hide_73, &hide_74,
+    &hide_75, DG_BUTTON(&reset_pmask)
+    &group_cs, &cs_input, &cs_work, &hide_76, DG_BUTTON(&reset_cs)
+    &group_quality, &blur_quality, &downsample, &upscale, &expand, &hide_45, &expand_amount, &hide_46, &hide_47,
+    DG_BUTTON(&reset_quality)
+    &group_output, &view, &source_opacity, &light_range, &unmult, &tonemap, &dither, DG_BUTTON(&reset_output)
+    &group_diag, &diag_log, &measure_gpu, DG_BUTTON(&dump_settings) nullptr};
 
 FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_FILTER,

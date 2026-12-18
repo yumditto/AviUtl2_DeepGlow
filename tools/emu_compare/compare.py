@@ -61,7 +61,8 @@ class Pair:
     def __init__(self):
         self.a = Emu(ORIG); self.a.init()
         self.b = Emu(NEW); self.b.init()
-        assert list(self.a.items) == list(self.b.items)
+        # 1.4.5 でグローの並びを変えたので、並びは問わず同じ項目があること
+        assert sorted(self.a.items) == sorted(self.b.items)
     def run(self, settings, **kw):
         pa = self.a.run_frame(settings, **kw); ea = list(self.a.events); la = list(self.a.log)
         pb = self.b.run_frame(settings, **kw); eb = list(self.b.events); lb = list(self.b.log)
