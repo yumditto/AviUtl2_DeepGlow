@@ -21,7 +21,7 @@ TEST_CASE("presets: 11 種類、1 つ目は標準で空、同じキーを 2 回�
 
 TEST_CASE("presets: 名前は元の意味のカタカナ英語 (1.4.7)。選択肢の値 0〜10 の並びは 1.4.0 と同じ") {
     const std::vector<std::wstring> expect = {L"スタンダード", L"ソフトグロー",   L"ネオン",     L"ハイライト",
-                                              L"フレイム",     L"アナモルフィック", L"ドリーミー", L"クロマティック",
+                                              L"フレイム",     L"アナモルフィック", L"ドリーム",   L"クロマティック",
                                               L"シネマ",       L"スターバースト",   L"ゴッドレイ"};
     const auto& p = presets();
     CHECK(p.size() == expect.size());
