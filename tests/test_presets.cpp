@@ -19,9 +19,10 @@ TEST_CASE("presets: 11 種類、1 つ目は標準で空、同じキーを 2 回�
     CHECK(preset_reset_items().size() == 5);
 }
 
-TEST_CASE("presets: 名前は短い日本語 (1.4.5)。選択肢の値 0〜10 の並びは 1.4.0 と同じ") {
-    const std::vector<std::wstring> expect = {L"標準", L"ほのか", L"彩光", L"煌めき", L"焔", L"蒼の一閃",
-                                              L"桜霞", L"虹彩", L"銀幕", L"綺羅星", L"後光"};
+TEST_CASE("presets: 名前は短い日本語、ひらがな混じり (1.4.6)。選択肢の値 0〜10 の並びは 1.4.0 と同じ") {
+    const std::vector<std::wstring> expect = {L"きほん",     L"ほのか",   L"あざやか",   L"まばゆさ",
+                                              L"ほむら",     L"青のひとすじ", L"さくら霞", L"虹のにじみ",
+                                              L"映画のいろ", L"きらぼし", L"天使のはしご"};
     const auto& p = presets();
     CHECK(p.size() == expect.size());
     std::set<std::wstring> seen;
