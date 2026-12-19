@@ -223,7 +223,62 @@ class Emu:
             e.w64(ppcode, blob)
             if e.arg(10): e.w64(e.arg(10), 0)
             return 0
+        # 1.6.0 自作プリセット: ファイルは e.vfs (path → bytes) に置く。フォルダは e.vdirs
+        e.vfs = {}; e.vdirs = set(); e.vfiles_open = {}
+        e.docs = 'C:\\Users\\emu\\Documents'
+        INVALID = 0xffffffffffffffff
+        def known_folder():
+            e.w64(e.arg(3), e.new_wstr(e.docs)); return 0
+        def create_dir():
+            pth = e.wstr(e.arg(0))
+            if pth in e.vdirs or pth in e.vfs: return 0
+            e.vdirs.add(pth); return 1
+        def file_attr():
+            pth = e.wstr(e.arg(0))
+            if pth in e.vdirs or pth == e.docs: return 0x10
+            if pth in e.vfs: return 0x80
+            return 0xffffffff
+        def create_file():
+            pth, disp = e.wstr(e.arg(0)), e.arg(4) & 0xffffffff
+            if disp == 1:  # CREATE_NEW
+                d = pth.rsplit('\\', 1)[0]
+                if pth in e.vfs or d not in e.vdirs: return INVALID
+                e.vfs[pth] = b''
+            elif disp == 3:  # OPEN_EXISTING
+                if pth not in e.vfs: return INVALID
+            else:
+                return INVALID
+            h = new_handle(); e.vfiles_open[h] = [pth, 0]; return h
+        def file_size():
+            f = e.vfiles_open.get(e.arg(0))
+            if not f: return 0
+            e.w64(e.arg(1), len(e.vfs[f[0]])); return 1
+        def read_file():
+            f = e.vfiles_open.get(e.arg(0))
+            if not f: return 0
+            data = e.vfs[f[0]][f[1]:f[1] + (e.arg(2) & 0xffffffff)]
+            e.mu.mem_write(e.arg(1), data); f[1] += len(data)
+            if e.arg(3): e.w32(e.arg(3), len(data))
+            return 1
+        def write_file():
+            f = e.vfiles_open.get(e.arg(0))
+            if not f: return 0
+            data = bytes(e.mu.mem_read(e.arg(1), e.arg(2) & 0xffffffff))
+            e.vfs[f[0]] = e.vfs[f[0]] + data; f[1] += len(data)
+            if e.arg(3): e.w32(e.arg(3), len(data))
+            return 1
+        def close_handle():
+            e.vfiles_open.pop(e.arg(0), None); return 1
+        def delete_file():
+            return 1 if e.vfs.pop(e.wstr(e.arg(0)), None) is not None else 0
+        def local_time():
+            # SYSTEMTIME: 年, 月, 曜日, 日, 時, 分, 秒, ミリ秒
+            e.mu.mem_write(e.arg(0), struct.pack('<8H', *getattr(e, 'now', (2026, 12, 6, 19, 16, 5, 9, 0))))
+            return 0
         table = {
+            'SHGetKnownFolderPath': known_folder, 'CoTaskMemFree': lambda: 0, 'CreateDirectoryW': create_dir,
+            'GetFileAttributesW': file_attr, 'CreateFileW': create_file, 'GetFileSizeEx': file_size, 'ReadFile': read_file,
+            'WriteFile': write_file, 'DeleteFileW': delete_file, 'GetLocalTime': local_time,
             'malloc': malloc_track, 'calloc': calloc, 'realloc': realloc, 'free': None, '_strdup': None,
             'memcpy': memcpy, 'memmove': memcpy, 'memset': memset, 'memcmp': memcmp, 'memchr': memchr,
             'strlen': strlen, 'wcslen': wcslen, 'strcmp': strcmp, 'strncmp': strncmp, 'wcscmp': wcscmp, 'strchr': strchr,
@@ -240,7 +295,7 @@ class Emu:
             'MultiByteToWideChar': mb2wc, 'WideCharToMultiByte': wc2mb,
             'D3DCompile': d3dcompile, 'TryEnterCriticalSection': lambda: 1, 'WaitForSingleObject': lambda: 0,
             'SetEvent': lambda: 1, 'ResetEvent': lambda: 1, 'ReleaseSemaphore': lambda: 1, 'GetHandleInformation': lambda: 1,
-            'DuplicateHandle': lambda: 1, 'CloseHandle': lambda: 1, 'GetTickCount64': lambda: 1000,
+            'DuplicateHandle': lambda: 1, 'CloseHandle': close_handle, 'GetTickCount64': lambda: 1000,
         }
         for imp_dll in self.pe.DIRECTORY_ENTRY_IMPORT:
             for imp in imp_dll.imports:

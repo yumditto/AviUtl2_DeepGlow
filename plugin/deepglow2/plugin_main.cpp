@@ -35,12 +35,14 @@
 #include "deepglow/plan.hpp"
 #include "deepglow/pool_policy.hpp"
 #include "deepglow/presets.hpp"
+#include "deepglow/user_preset.hpp"
 #include "gpu/pipeline.hpp"
 #include "log.hpp"
+#include "user_files.hpp"
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.5.1"
+#define DG_VERSION L"1.6.0"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -56,6 +58,7 @@ namespace {
 bool func_proc_video(FILTER_PROC_VIDEO* video);
 #ifndef DEEPGLOW_NO_BUTTONS
 void apply_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
+void save_user_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
 void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
 void reset_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR group);
 #endif
@@ -76,11 +79,14 @@ constexpr wchar_t kImageFilter[] =
 auto group_preset = FILTER_ITEM_GROUP(L"プリセット", false);
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
-// 選択肢の名前は core の presets() の名前 (1.4.5〜1.4.7 で変更。値 0〜10 は同じ)
+constexpr wchar_t kUserPresetName[] = L"カスタム (ファイル)";
+constexpr wchar_t kUserPresetFilter[] = L"Lumina Glow プリセット (*.lgpreset)\0*.lgpreset\0すべて (*.*)\0*.*\0";
+// 選択肢の名前は core の presets() の名前 (1.4.5〜1.4.7 で変更。値 0〜10 は同じ)。1.6.0 で「カスタム (ファイル)」(値 100) を足した
 FILTER_ITEM_SELECT::ITEM* preset_kind_list = [] {
     static std::vector<FILTER_ITEM_SELECT::ITEM> list;
     const auto& p = deepglow::presets();
     for (std::size_t i = 0; i < p.size(); ++i) list.push_back({p[i].name, static_cast<int>(i)});
+    list.push_back({kUserPresetName, deepglow::kUserPresetValue});  // 1.6.0: 自作プリセットのファイル
     list.push_back({nullptr, 0});
     return list.data();
 }();
@@ -90,6 +96,11 @@ auto preset_kind = FILTER_ITEM_SELECT(L"プリセット::種類", 0, preset_kind
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
 auto preset_apply = FILTER_ITEM_BUTTON(L"プリセット::適用", apply_preset);
+// 1.6.0: 自作プリセット。「今の設定を保存」でドキュメント\Lumina Glow\プリセット にファイルを作り、
+// 種類「カスタム (ファイル)」でファイルを選んで「適用」すると読み込む
+auto preset_file = FILTER_ITEM_FILE(L"プリセット::ファイル", L"", kUserPresetFilter);
+auto preset_save = FILTER_ITEM_BUTTON(L"プリセット::今の設定を保存", save_user_preset);
+auto hide_81 = FILTER_ITEM_HIDE_RULE(L"プリセット::ファイル", L"プリセット::種類", Op::NOT_EQUAL, deepglow::kUserPresetValue);
 #endif
 auto group_glow = FILTER_ITEM_GROUP(L"グロー");
 // 1.5.0: 「絞り (アイリス)」を足した (段と重みは指数と同じで、外側の光を絞りの形にする)
@@ -382,7 +393,8 @@ auto dump_settings = FILTER_ITEM_BUTTON(L"設定をログに出す", dump_settin
 // グループの並び (1.4.5 で変更): プリセット・グロー・入力・スタイル・画像ベースグロー・ちらつき・瞬き・アナモルフィック・
 // レンズダート・光条・光芒・位置マスク・色空間・品質・出力・診断。値は名前で保存されるので、並びを変えても前の場面は開ける
 void* items[] = {
-    DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_BUTTON(&preset_apply)
+    DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_PRESET(&preset_file) DG_BUTTON(&preset_apply)
+    DG_BUTTON(&preset_save) DG_PRESET(&hide_81)
     &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
     &iris_blades, &iris_round, &iris_rotation, &iris_edge, &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, &hide_80,
     DG_BUTTON(&reset_glow)
@@ -587,6 +599,78 @@ void reset_group(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWS
     report(std::wstring(L"「") + group + L"」を初期値に戻した", r);
 }
 
+// 本体の今の値 (文字列)。読めなければ空
+std::string item_value(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, const wchar_t* key) {
+    if (!edit->get_object_item_value) return "";
+    const char* v = edit->get_object_item_value(object, effect, key);
+    return v ? v : "";
+}
+
+// 自作プリセット (1.6.0): プリセット・診断のほかの項目を、今の値 (本体の書き方のまま) でファイルに書く。
+// ドキュメント\Lumina Glow\プリセット に日時の名前で新しく作り、種類を「カスタム (ファイル)」・ファイルをそれにする
+void save_user_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
+    if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
+    if (!edit->get_object_item_value) return log_error(DG_LOG L"プリセットの保存: 本体から設定の値を読めない");
+    std::vector<deepglow::UserPresetEntry> entries;
+    for (const auto& it : g_items) {
+        if (!deepglow::user_preset_includes_group(it.group)) continue;
+        if (const char* v = edit->get_object_item_value(object, effect, it.key.c_str())) entries.push_back({it.key, v});
+    }
+    const std::wstring dir = user_preset_folder();
+    if (dir.empty()) return log_error(DG_LOG L"プリセットの保存: ドキュメントに「Lumina Glow\\プリセット」フォルダを作れなかった");
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    local_time(y, mo, d, h, mi, s);
+    const std::string data = deepglow::format_user_preset(entries, DG_VERSION);
+    std::wstring path;
+    bool ok = false;
+    for (int n = 1; n <= 99 && !ok; ++n) {
+        path = dir + L"\\" + deepglow::user_preset_file_name(y, mo, d, h, mi, s, n);
+        if (file_exists(path)) continue;
+        ok = write_new_file(path, data);
+    }
+    if (!ok) return log_error(DG_LOG L"プリセットの保存: ファイルを書けなかった (%ls)", path.c_str());
+    WriteResult r;
+    if (const ItemInfo* f = find_item(L"プリセット::ファイル")) write_item(edit, object, effect, *f, {0.0, path}, r);
+    if (const ItemInfo* k = find_item(L"プリセット::種類")) write_item(edit, object, effect, *k, {double(deepglow::kUserPresetValue), L""}, r);
+    log_info(DG_LOG L"今の設定をプリセットに保存した (%lu 項目): %ls", static_cast<unsigned long>(entries.size()), path.c_str());
+    if (!r.failed.empty()) report(L"保存したファイルを「プリセット」に選ぶ", r);
+}
+
+// 自作プリセットを読み込む: プリセット・診断のほかの項目を初期値にし、ファイルにある項目はその値にする
+void apply_user_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect) {
+    std::wstring path = deepglow::from_utf8(item_value(edit, object, effect, L"プリセット::ファイル"));
+    if (path.empty() && preset_file.value) path = preset_file.value;
+    if (path.empty()) return log_warn(DG_LOG L"カスタムプリセット: 「ファイル」でプリセットのファイル (.lgpreset) を選んでください");
+    std::string text;
+    if (!read_whole_file(path, text)) return log_error(DG_LOG L"カスタムプリセット: ファイルを読めなかった (%ls)", path.c_str());
+    std::vector<deepglow::UserPresetEntry> entries;
+    if (!deepglow::parse_user_preset(text, entries))
+        return log_error(DG_LOG L"カスタムプリセット: Lumina Glow のプリセットのファイルではない (%ls)", path.c_str());
+    std::vector<Target> plan(g_items.size());
+    std::vector<bool> use(g_items.size(), false);
+    for (std::size_t i = 0; i < g_items.size(); ++i)
+        if (deepglow::user_preset_includes_group(g_items[i].group)) {
+            use[i] = true;
+            plan[i] = default_target(g_items[i]);
+        }
+    int unknown = 0;
+    for (const auto& e : entries) {
+        bool found = false;
+        for (std::size_t i = 0; i < g_items.size(); ++i)
+            if (use[i] && g_items[i].key == e.key) {
+                plan[i] = preset_target(g_items[i], deepglow::from_utf8(e.value));
+                found = true;
+            }
+        if (!found) ++unknown;
+    }
+    WriteResult r;
+    for (std::size_t i = 0; i < g_items.size(); ++i)
+        if (use[i]) write_item(edit, object, effect, g_items[i], plan[i], r);
+    const std::size_t slash = path.find_last_of(L"\\/");
+    report(L"カスタムプリセット「" + (slash == std::wstring::npos ? path : path.substr(slash + 1)) + L"」を適用した", r);
+    if (unknown > 0) log_info(DG_LOG L"カスタムプリセット: この版に無い項目 %d 個は飛ばした", unknown);
+}
+
 void apply_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
     if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
     const auto& list = deepglow::presets();
@@ -601,8 +685,10 @@ void apply_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCW
                     index = static_cast<int>(i);
                     break;
                 }
+            if (s8 == std::to_string(deepglow::kUserPresetValue) || w == kUserPresetName) index = deepglow::kUserPresetValue;
         }
     }
+    if (index == deepglow::kUserPresetValue) return apply_user_preset(edit, object, effect);
     if (index < 0 || index >= static_cast<int>(list.size())) index = 0;
     const auto& preset = list[static_cast<std::size_t>(index)];
     // 見た目のグループと項目は初期値、プリセットにある項目はその値。項目の並び順に、変わる項目だけを書く (前のプリセットの値を残さない)

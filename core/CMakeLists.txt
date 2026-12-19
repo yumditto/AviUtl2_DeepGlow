@@ -10,6 +10,7 @@ add_library(deepglow_core STATIC
   src/presets.cpp
   src/pool_policy.cpp
   src/iris.cpp
+  src/user_preset.cpp
 )
 add_library(deepglow::core ALIAS deepglow_core)
 target_include_directories(deepglow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

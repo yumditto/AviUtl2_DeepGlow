@@ -45,6 +45,7 @@ file(CONFIGURE OUTPUT ${_shader_header} CONTENT "${_content}" @ONLY)
 set(_plugin_sources
   deepglow2/plugin_main.cpp
   deepglow2/log.cpp
+  deepglow2/user_files.cpp
   deepglow2/gpu/d3d_common.cpp
   deepglow2/gpu/state_guard.cpp
   deepglow2/gpu/texture_pool.cpp
@@ -57,7 +58,7 @@ function(deepglow_plugin target output)
   set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME "${output}" SUFFIX ".auf2")
   target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/deepglow2)
   # d3dcompiler_47.dll は Windows 10 以降に標準で入っている
-  target_link_libraries(${target} PRIVATE aviutl2_sdk deepglow::core d3d11 d3dcompiler)
+  target_link_libraries(${target} PRIVATE aviutl2_sdk deepglow::core d3d11 d3dcompiler shell32 ole32)
   deepglow_configure_target(${target})
   if(MINGW)
     # MinGW ランタイム DLL に依存しないよう静的リンク

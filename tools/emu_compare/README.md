@@ -92,6 +92,15 @@ IRIS_SET=edge python3 -I tools/emu_compare/iris_samples.py docs/S20_見本.png  
 - 1.5.1 で絞りの定数が 1184 バイトになったので、replay.py の定数の置き場を 1 回 2048 バイトにした (前は 1024 で、はみ出した分が読めなかった)
 - 1.4.7 と比べるときの `LUMINA_NEW_ITEMS` は 1.5.1 から `絞り::羽根の数,絞り::丸み,絞り::回転,絞り::輪郭のくっきり`
 
+## 自作プリセットの確認 (user_preset_check.py、1.6.0)
+
+```sh
+python3 -I tools/emu_compare/user_preset_check.py   # 保存 → 適用で値が戻る、壊れたファイルでは何も書かない
+```
+
+- emu_d3d.py に仮のファイル置き場 (`e.vfs`) を足した (SHGetKnownFolderPath・CreateFileW・ReadFile・WriteFile など)。ドキュメントは `C:\Users\emu\Documents`、今の日時は `e.now`
+- 1.5.1 と比べるときの `LUMINA_NEW_ITEMS` は `プリセット::ファイル,プリセット::今の設定を保存`
+
 ## 限界
 
 - sweep.py・buttons.py はシェーダそのものは動かさない (シェーダの文が同じことは別に確かめる)。シェーダを変えた版どうしは pixels.py で比べる
