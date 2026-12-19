@@ -99,7 +99,9 @@ python3 -I tools/emu_compare/user_preset_check.py   # 保存 → 適用で値が
 ```
 
 - emu_d3d.py に仮のファイル置き場 (`e.vfs`) を足した (SHGetKnownFolderPath・CreateFileW・ReadFile・WriteFile など)。ドキュメントは `C:\Users\emu\Documents`、今の日時は `e.now`
-- 1.5.1 と比べるときの `LUMINA_NEW_ITEMS` は `プリセット::ファイル,プリセット::今の設定を保存`
+- 1.6.1 の保存の窓: GetSaveFileNameW は `e.save_choice` (None でキャンセル) を選んだことにし、出したときの中身を `e.save_dialogs` に残す。
+  窓はボタンの呼び出しのあとにスレッドのタイマー (SetTimer) で出すので、`e.fire_timers()` で本体のメッセージの処理の代わりをする
+- 1.5.1 と比べるときの `LUMINA_NEW_ITEMS` は `プリセット::ファイル,プリセット::設定を保存`
 
 ## 限界
 

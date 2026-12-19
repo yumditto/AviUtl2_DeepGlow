@@ -244,6 +244,10 @@ class Emu:
                 d = pth.rsplit('\\', 1)[0]
                 if pth in e.vfs or d not in e.vdirs: return INVALID
                 e.vfs[pth] = b''
+            elif disp == 2:  # CREATE_ALWAYS
+                d = pth.rsplit('\\', 1)[0]
+                if d not in e.vdirs and d != e.docs: return INVALID
+                e.vfs[pth] = b''
             elif disp == 3:  # OPEN_EXISTING
                 if pth not in e.vfs: return INVALID
             else:
@@ -275,7 +279,23 @@ class Emu:
             # SYSTEMTIME: 年, 月, 曜日, 日, 時, 分, 秒, ミリ秒
             e.mu.mem_write(e.arg(0), struct.pack('<8H', *getattr(e, 'now', (2026, 12, 6, 19, 16, 5, 9, 0))))
             return 0
+        # 1.6.1 保存の窓: e.save_choice (None ならキャンセル) を選んだことにする。出したときの初めの場所・名前は e.save_dialogs に
+        e.timers = {}; e.save_dialogs = []; e.save_choice = None
+        def set_timer():
+            tid = 0x5000 + len(e.timers); e.timers[tid] = e.arg(3); return tid
+        def kill_timer():
+            return 1 if e.timers.pop(e.arg(1), None) is not None else 0
+        def save_dialog():
+            o = e.arg(0)
+            buf, nmax = e.r64(o + 48), e.r32(o + 56)
+            init = e.wstr(e.r64(o + 80)) if e.r64(o + 80) else None
+            e.save_dialogs.append({'owner': e.r64(o + 8), 'dir': init, 'name': e.wstr(buf), 'title': e.wstr(e.r64(o + 88)),
+                                   'defext': e.wstr(e.r64(o + 104)), 'flags': e.r32(o + 96)})
+            if e.save_choice is None: return 0
+            e.mu.mem_write(buf, (e.save_choice + '\0').encode('utf-16-le')); return 1
         table = {
+            'SetTimer': set_timer, 'KillTimer': kill_timer, 'GetSaveFileNameW': save_dialog, 'CommDlgExtendedError': lambda: 0,
+            'GetActiveWindow': lambda: 0x4242, 'IsWindow': lambda: 1,
             'SHGetKnownFolderPath': known_folder, 'CoTaskMemFree': lambda: 0, 'CreateDirectoryW': create_dir,
             'GetFileAttributesW': file_attr, 'CreateFileW': create_file, 'GetFileSizeEx': file_size, 'ReadFile': read_file,
             'WriteFile': write_file, 'DeleteFileW': delete_file, 'GetLocalTime': local_time,
@@ -650,4 +670,12 @@ def _raw_items(self):
         if t == 'group': g = n
         out.append((t, n, g, it)); p += 8
     return out
-Emu.press = _press; Emu._raw_items = _raw_items
+def _fire_timers(self):
+    # 本体のメッセージの処理の代わり: 溜まったスレッドのタイマーを呼ぶ (TIMERPROC(hwnd, WM_TIMER, id, time))
+    n = 0
+    while self.timers:
+        tid, proc = next(iter(self.timers.items()))
+        self.call(proc, 0, 0x113, tid, 0); n += 1
+        self.timers.pop(tid, None)
+    return n
+Emu.press = _press; Emu._raw_items = _raw_items; Emu.fire_timers = _fire_timers

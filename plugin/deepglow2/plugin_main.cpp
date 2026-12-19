@@ -42,7 +42,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.6.0"
+#define DG_VERSION L"1.6.1"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -96,10 +96,10 @@ auto preset_kind = FILTER_ITEM_SELECT(L"プリセット::種類", 0, preset_kind
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
 auto preset_apply = FILTER_ITEM_BUTTON(L"プリセット::適用", apply_preset);
-// 1.6.0: 自作プリセット。「今の設定を保存」でドキュメント\Lumina Glow\プリセット にファイルを作り、
+// 1.6.0: 自作プリセット。「設定を保存」(1.6.1 で名前を変え、保存先とファイル名を選べるようにした) でファイルを作り、
 // 種類「カスタム (ファイル)」でファイルを選んで「適用」すると読み込む
 auto preset_file = FILTER_ITEM_FILE(L"プリセット::ファイル", L"", kUserPresetFilter);
-auto preset_save = FILTER_ITEM_BUTTON(L"プリセット::今の設定を保存", save_user_preset);
+auto preset_save = FILTER_ITEM_BUTTON(L"プリセット::設定を保存", save_user_preset);
 auto hide_81 = FILTER_ITEM_HIDE_RULE(L"プリセット::ファイル", L"プリセット::種類", Op::NOT_EQUAL, deepglow::kUserPresetValue);
 #endif
 auto group_glow = FILTER_ITEM_GROUP(L"グロー");
@@ -606,34 +606,44 @@ std::string item_value(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect,
     return v ? v : "";
 }
 
-// 自作プリセット (1.6.0): プリセット・診断のほかの項目を、今の値 (本体の書き方のまま) でファイルに書く。
-// ドキュメント\Lumina Glow\プリセット に日時の名前で新しく作り、種類を「カスタム (ファイル)」・ファイルをそれにする
+// 自作プリセット (1.6.0、1.6.1 で保存先を選べるように): プリセット・診断のほかの項目を、今の値 (本体の書き方のまま) でファイルに書く。
+// ボタンの呼び出しは本体の編集の最中なので、ここでは値を読むだけにし、保存の窓は呼び出しが終わってから出す (本体が固まらないように)
+struct PendingSave {
+    std::string data;
+    std::size_t count = 0;
+    HWND owner = nullptr;
+};
+PendingSave g_pending_save;      // メインスレッドだけで使う
+std::wstring g_last_preset_dir;  // 前に保存したフォルダ (次の窓の初めの場所)
+
+void finish_save_user_preset() {
+    const PendingSave p = std::move(g_pending_save);
+    g_pending_save = {};
+    std::wstring dir = g_last_preset_dir;
+    if (dir.empty()) dir = user_preset_folder();  // 初めはドキュメント\Lumina Glow\プリセット (無ければ作る)
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    local_time(y, mo, d, h, mi, s);
+    std::wstring path, error;
+    if (!ask_save_path(p.owner, dir, deepglow::user_preset_file_name(y, mo, d, h, mi, s), path, error)) {
+        if (!error.empty()) log_error(DG_LOG L"設定の保存: %ls", error.c_str());
+        return;  // キャンセル
+    }
+    if (!write_whole_file(path, p.data)) return log_error(DG_LOG L"設定の保存: ファイルを書けなかった (%ls)", path.c_str());
+    const std::size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) g_last_preset_dir = path.substr(0, slash);
+    log_info(DG_LOG L"設定をプリセットに保存した (%lu 項目): %ls", static_cast<unsigned long>(p.count), path.c_str());
+}
+
 void save_user_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
     if (!edit || !object) return log_error(DG_LOG L"ボタン: 本体から編集の窓口を受け取れなかった");
-    if (!edit->get_object_item_value) return log_error(DG_LOG L"プリセットの保存: 本体から設定の値を読めない");
+    if (!edit->get_object_item_value) return log_error(DG_LOG L"設定の保存: 本体から設定の値を読めない");
     std::vector<deepglow::UserPresetEntry> entries;
     for (const auto& it : g_items) {
         if (!deepglow::user_preset_includes_group(it.group)) continue;
         if (const char* v = edit->get_object_item_value(object, effect, it.key.c_str())) entries.push_back({it.key, v});
     }
-    const std::wstring dir = user_preset_folder();
-    if (dir.empty()) return log_error(DG_LOG L"プリセットの保存: ドキュメントに「Lumina Glow\\プリセット」フォルダを作れなかった");
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
-    local_time(y, mo, d, h, mi, s);
-    const std::string data = deepglow::format_user_preset(entries, DG_VERSION);
-    std::wstring path;
-    bool ok = false;
-    for (int n = 1; n <= 99 && !ok; ++n) {
-        path = dir + L"\\" + deepglow::user_preset_file_name(y, mo, d, h, mi, s, n);
-        if (file_exists(path)) continue;
-        ok = write_new_file(path, data);
-    }
-    if (!ok) return log_error(DG_LOG L"プリセットの保存: ファイルを書けなかった (%ls)", path.c_str());
-    WriteResult r;
-    if (const ItemInfo* f = find_item(L"プリセット::ファイル")) write_item(edit, object, effect, *f, {0.0, path}, r);
-    if (const ItemInfo* k = find_item(L"プリセット::種類")) write_item(edit, object, effect, *k, {double(deepglow::kUserPresetValue), L""}, r);
-    log_info(DG_LOG L"今の設定をプリセットに保存した (%lu 項目): %ls", static_cast<unsigned long>(entries.size()), path.c_str());
-    if (!r.failed.empty()) report(L"保存したファイルを「プリセット」に選ぶ", r);
+    g_pending_save = {deepglow::format_user_preset(entries, DG_VERSION), entries.size(), GetActiveWindow()};
+    if (!run_after_current(finish_save_user_preset)) log_error(DG_LOG L"設定の保存: 保存の窓を出す準備ができなかった");
 }
 
 // 自作プリセットを読み込む: プリセット・診断のほかの項目を初期値にし、ファイルにある項目はその値にする

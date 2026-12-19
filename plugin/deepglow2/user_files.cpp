@@ -1,7 +1,11 @@
 #include "user_files.hpp"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <shlobj.h>
+
+#include <algorithm>
+#include <vector>
 
 namespace deepglow::win {
 
@@ -42,17 +46,14 @@ bool read_whole_file(const std::wstring& path, std::string& out) {
     return ok;
 }
 
-bool write_new_file(const std::wstring& path, const std::string& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+bool write_whole_file(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD put = 0;
     const bool ok = WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &put, nullptr) && put == data.size();
     CloseHandle(h);
-    if (!ok) DeleteFileW(path.c_str());
     return ok;
 }
-
-bool file_exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 void local_time(int& year, int& month, int& day, int& hour, int& minute, int& second) {
     SYSTEMTIME t{};
@@ -63,6 +64,53 @@ void local_time(int& year, int& month, int& day, int& hour, int& minute, int& se
     hour = t.wHour;
     minute = t.wMinute;
     second = t.wSecond;
+}
+
+bool ask_save_path(HWND owner, const std::wstring& initial_dir, const std::wstring& default_name, std::wstring& path,
+                   std::wstring& error) {
+    std::vector<wchar_t> buf(32768, L'\0');
+    default_name.copy(buf.data(), std::min<std::size_t>(default_name.size(), buf.size() - 1));
+    static const wchar_t filter[] = L"Lumina Glow プリセット (*.lgpreset)\0*.lgpreset\0すべて (*.*)\0*.*\0";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = (owner && IsWindow(owner)) ? owner : nullptr;
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.lpstrInitialDir = initial_dir.empty() ? nullptr : initial_dir.c_str();
+    ofn.lpstrTitle = L"Lumina Glow: 設定を保存";
+    ofn.lpstrDefExt = L"lgpreset";
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (GetSaveFileNameW(&ofn)) {
+        path = buf.data();
+        return !path.empty();
+    }
+    const DWORD code = CommDlgExtendedError();
+    if (code != 0) error = L"保存の窓を出せなかった (CommDlgExtendedError=" + std::to_wstring(code) + L")";
+    return false;
+}
+
+namespace {
+void (*g_after)() = nullptr;
+UINT_PTR g_after_timer = 0;
+
+void CALLBACK after_timer(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    if (id == g_after_timer) g_after_timer = 0;
+    void (*fn)() = g_after;
+    g_after = nullptr;
+    if (fn) fn();
+}
+}  // namespace
+
+bool run_after_current(void (*fn)()) {
+    g_after = fn;
+    if (g_after_timer) return true;
+    // スレッドのタイマー (窓なし)。本体のメッセージの処理で、ボタンの呼び出しが終わったあとに after_timer が呼ばれる
+    g_after_timer = SetTimer(nullptr, 0, 0, after_timer);
+    if (!g_after_timer) g_after = nullptr;
+    return g_after_timer != 0;
 }
 
 }  // namespace deepglow::win

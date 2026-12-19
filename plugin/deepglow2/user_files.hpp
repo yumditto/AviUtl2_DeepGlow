@@ -1,5 +1,7 @@
 #pragma once
-// 自作プリセット (1.6.0) のファイルの読み書き (Windows)。書式は core の user_preset
+// 自作プリセット (1.6.0〜) のファイルの読み書きと、保存の窓 (Windows)。書式は core の user_preset
+#include <windows.h>
+
 #include <string>
 
 namespace deepglow::win {
@@ -8,10 +10,18 @@ namespace deepglow::win {
 std::wstring user_preset_folder();
 // ファイルを丸ごと読む (8 MB まで)。読めなければ false
 bool read_whole_file(const std::wstring& path, std::string& out);
-// 新しいファイルとして書く (同じ名前があれば失敗)。書けなければ false
-bool write_new_file(const std::wstring& path, const std::string& data);
-bool file_exists(const std::wstring& path);
+// ファイルに書く (あれば上書き)。書けなければ false
+bool write_whole_file(const std::wstring& path, const std::string& data);
 // 今の日時 (ローカル)
 void local_time(int& year, int& month, int& day, int& hour, int& minute, int& second);
+
+// 「名前を付けて保存」の窓 (Windows の標準のもの)。initial_dir に default_name を入れて出す。
+// 選んだら path に入れて true。キャンセル・失敗は false (失敗のときは error に理由)
+bool ask_save_path(HWND owner, const std::wstring& initial_dir, const std::wstring& default_name, std::wstring& path,
+                   std::wstring& error);
+
+// fn を、今の処理 (ボタンの呼び出し = 本体の編集の最中) が終わったあとに、同じ (メイン) スレッドで呼ぶ。
+// 窓を出すのは本体の編集の最中を避ける (本体が固まらないように)。まだ呼ばれていない fn があれば置き換える
+bool run_after_current(void (*fn)());
 
 }  // namespace deepglow::win
