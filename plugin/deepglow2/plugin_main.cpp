@@ -40,7 +40,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.5.0"
+#define DG_VERSION L"1.5.1"
 #define DG_LOG L"[Lumina Glow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -106,6 +106,8 @@ auto falloff = FILTER_ITEM_TRACK(L"減衰", 2.0, 0.5, 4.0, 0.01);
 auto iris_blades = FILTER_ITEM_TRACK(L"絞り::羽根の数", 6.0, 3.0, 16.0, 1.0);
 auto iris_round = FILTER_ITEM_TRACK(L"絞り::丸み", 0.0, 0.0, 100.0, 0.1);
 auto iris_rotation = FILTER_ITEM_TRACK(L"絞り::回転", 0.0, -360.0, 360.0, 0.01);
+// 1.5.1: 0 で 1.5.0 と同じ。上げると、光の外側に縁のくっきりした絞りの形が出る
+auto iris_edge = FILTER_ITEM_TRACK(L"絞り::輪郭のくっきり", 0.0, 0.0, 100.0, 0.1);
 FILTER_ITEM_SELECT::ITEM blend_mode_list[] = {{L"加算", 0}, {L"スクリーン", 1}, {L"比較(明)", 2}, {nullptr, 0}};
 auto blend_mode = FILTER_ITEM_SELECT(L"合成モード", 0, blend_mode_list);
 // 減衰は指数・絞りで使う (1.5.0 で「指数のときだけ」から「ガウスでないとき」に)
@@ -113,6 +115,7 @@ auto hide_1 = FILTER_ITEM_HIDE_RULE(L"減衰", L"グロー::種類", Op::EQUAL, 
 auto hide_77 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_78 = FILTER_ITEM_HIDE_RULE(L"絞り::丸み", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_79 = FILTER_ITEM_HIDE_RULE(L"絞り::回転", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_80 = FILTER_ITEM_HIDE_RULE(L"絞り::輪郭のくっきり", L"グロー::種類", Op::NOT_EQUAL, 2);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_glow = FILTER_ITEM_BUTTON(L"グロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"グロー"); });
 #endif
@@ -381,7 +384,8 @@ auto dump_settings = FILTER_ITEM_BUTTON(L"設定をログに出す", dump_settin
 void* items[] = {
     DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_BUTTON(&preset_apply)
     &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
-    &iris_blades, &iris_round, &iris_rotation, &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, DG_BUTTON(&reset_glow)
+    &iris_blades, &iris_round, &iris_rotation, &iris_edge, &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, &hide_80,
+    DG_BUTTON(&reset_glow)
     &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref,
     &mask_layer, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input)
     &group_style, &aspect, &angle, &ca_mode, &ca_strength, &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8,
@@ -766,6 +770,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     settings.iris.blades = static_cast<int>(std::lround(iris_blades.value));
     settings.iris.roundness = iris_round.value / 100.0;
     settings.iris.rotation_deg = iris_rotation.value;
+    settings.iris.edge = iris_edge.value / 100.0;
     settings.aspect = aspect.value;
     settings.angle_deg = angle.value;
     settings.quality = static_cast<deepglow::Quality>(std::clamp(blur_quality.value, 0, 2));

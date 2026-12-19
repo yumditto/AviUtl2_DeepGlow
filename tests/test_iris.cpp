@@ -213,3 +213,49 @@ TEST_CASE("iris: 広い光 (レンズダート) の割合") {
     }
     CHECK(near(outer[1], e3 / ej, 1e-5));
 }
+
+TEST_CASE("iris: 輪郭のくっきり 0 は今までと同じ、上げると帯ごとの光の量はそのままで縁のくっきりした形が重なる") {
+    GlowSettings s = iris_settings(150.0, 6, 0.0, 10.0);
+    s.rgb_radius = {1.3, 1.0, 0.8};
+    const auto p0 = make_glow_plan(s, {320, 180}, false);
+    CHECK(p0.iris.edge == 0.0f);
+    for (const auto& b : p0.iris.bands)
+        for (std::size_t c = 0; c < 3; ++c) CHECK(b.flat[c] == 0.0f);
+    const double rc = iris_circumradius(6, 0.0);
+    const double a = -std::numbers::pi / 2.0 + 10.0 * std::numbers::pi / 180.0;  // 角の向き (真上 + 回転)
+    for (double k : {0.3, 1.0}) {
+        GlowSettings e = s;
+        e.iris.edge = k;
+        const auto pk = make_glow_plan(e, {320, 180}, false);
+        const auto& p = pk.iris;
+        CHECK(p.enabled && p.level == p0.iris.level && p.nx == p0.iris.nx && p.extent == p0.iris.extent);
+        CHECK(p.bands.size() == p0.iris.bands.size());
+        if (p.bands.size() != p0.iris.bands.size()) continue;
+        for (std::size_t c = 0; c < 3; ++c) CHECK(p.mean_pos[c] == p0.iris.mean_pos[c]);
+        for (std::size_t b = 0; b < p.bands.size(); ++b) {
+            const auto& bk = p.bands[b];
+            for (std::size_t c = 0; c < 3; ++c) {
+                CHECK(near(bk.density[c], (1.0 - k) * p0.iris.bands[b].density[c], 1e-6 * p0.iris.bands[b].density[c] + 1e-12));
+                if (bk.energy[c] <= 0.0f) continue;
+                // 平らな形の光の量 = k × 帯の光の量 (面積 π ρ1²)
+                const double rho1 = 1.0 / std::sqrt(static_cast<double>(bk.inv_rho1_sq[c]));
+                CHECK(near(bk.flat[c] * std::numbers::pi * rho1 * rho1, k * bk.energy[c], 1e-5 * bk.energy[c]));
+                // 帯の縁 (角の向き) のすぐ内と外で、その帯の平らな形の値だけ飛ぶ
+                const double d = rho1 * rc;
+                const auto in = iris_kernel_at(p, (d - 0.01) * std::cos(a), (d - 0.01) * std::sin(a));
+                const auto out = iris_kernel_at(p, (d + 0.01) * std::cos(a), (d + 0.01) * std::sin(a));
+                double jump = 0.0;  // 同じ大きさの縁を持つ帯 (色ごとに外側が違うと重ならない) の分
+                for (const auto& o : p.bands)
+                    if (o.energy[c] > 0.0f && std::fabs(1.0 / std::sqrt(static_cast<double>(o.inv_rho1_sq[c])) - rho1) < 1e-6) jump += o.flat[c];
+                CHECK(near(in[c] - out[c], jump, 0.02 * jump + 1e-6 * in[c]));
+            }
+        }
+        // 合計 (光の量) は変わらない
+        const auto sum = kernel_sum(p, p.extent + 2);
+        for (std::size_t c = 0; c < 3; ++c) CHECK(near(sum[c], p.energy[c], 0.02 * p.energy[c]));
+        // 広い光の割合は変わらない (帯ごとの光の量が同じ)
+        const int n = pk.main.levels();
+        const auto w0 = iris_wide_scale(p0.iris, n - 3), wk = iris_wide_scale(p, n - 3);
+        for (std::size_t c = 0; c < 3; ++c) CHECK(wk[c] == w0[c]);
+    }
+}

@@ -67,12 +67,15 @@ struct IrisConstants {
     float energy[4];
     float wide[4];
     float ca[4];
+    float edge[4];  // 1.5.1 輪郭のくっきり (x = 1 で使う)
     float band_a[kIrisMaxBands][4];
     float band_b[kIrisMaxBands][4];
     float band_d[kIrisMaxBands][4];
+    float band_f[kIrisMaxBands][4];  // 1.5.1
 };
-static_assert(sizeof(IrisConstants) == 912);
-static_assert(offsetof(IrisConstants, band_a) == 144);
+static_assert(sizeof(IrisConstants) == 1184);
+static_assert(offsetof(IrisConstants, band_a) == 160);
+static_assert(offsetof(IrisConstants, band_f) == 928);
 constexpr DXGI_FORMAT kFftFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;  // FFT の途中 (複素数 2 つ)
 
 bool compile_cs(ID3D11Device* device, const char* src, const char* file, const char* entry, ComPtr<ID3D11ComputeShader>& out,
@@ -489,6 +492,7 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
     c.shape[3] = ip.roundness;
     c.phase[0] = ip.phase;
     for (int k = 0; k < 3; ++k) c.energy[k] = ip.energy[static_cast<size_t>(k)];
+    if (ip.edge > 0.0f) c.edge[0] = 1.0f;  // 輪郭のくっきり (1.5.1)
     if (wide_out) {
         const auto ws = iris_wide_scale(ip, wide_at);
         for (int k = 0; k < 3; ++k) c.wide[k] = ws[static_cast<size_t>(k)];
@@ -499,6 +503,7 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
         for (int k = 0; k < 3; ++k) {
             c.band_b[b][k] = band.inv_rho1_sq[k];
             c.band_d[b][k] = band.density[k];
+            c.band_f[b][k] = band.flat[k];
         }
     }
     auto go = [&](ID3D11ComputeShader* cs, PoolTexture* t0, PoolTexture* t1, PoolTexture* u0, PoolTexture* u1, int gx, int gy) {

@@ -288,7 +288,7 @@ def replay(emu, content=None, read=None, upto=None):
             vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount=max(nd, 1) * 2),
             vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount=max(nd, 1) * 2),
             vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptorCount=max(nd, 1))]), None)
-    CB = 1024
+    CB = 2048  # 1.5.1 の絞りの定数は 1184 バイト
     ubuf, umem = v.buffer(max(nd, 1) * CB, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
     up = vk.vkMapMemory(v.dev, umem, 0, max(nd, 1) * CB, 0)
     staging = []

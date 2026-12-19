@@ -19,14 +19,15 @@ NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminaGlow.auf2')
 
 
 def parse_cb(cb):
-    b = cb + b'\0' * max(0, 912 - len(cb))
+    b = cb + b'\0' * max(0, 1184 - len(cb))
     i4 = lambda o: struct.unpack('<4i', b[o:o + 16])
     f4 = lambda o: struct.unpack('<4f', b[o:o + 16])
     p = {'fft': i4(0), 'area': i4(16), 'flags': i4(32), 'rect': i4(48), 'shape': f4(64), 'phase': f4(80), 'energy': f4(96),
-         'wide': f4(112), 'ca': f4(128)}
-    p['band_a'] = [f4(144 + 16 * k) for k in range(16)]
-    p['band_b'] = [f4(400 + 16 * k) for k in range(16)]
-    p['band_d'] = [f4(656 + 16 * k) for k in range(16)]
+         'wide': f4(112), 'ca': f4(128), 'edge': f4(144)}
+    p['band_a'] = [f4(160 + 16 * k) for k in range(16)]
+    p['band_b'] = [f4(416 + 16 * k) for k in range(16)]
+    p['band_d'] = [f4(672 + 16 * k) for k in range(16)]
+    p['band_f'] = [f4(928 + 16 * k) for k in range(16)]  # 1.5.1 輪郭のくっきり
     return p
 
 
@@ -49,10 +50,21 @@ def kernel(p):
             inv = 1.0 / (m * m)
             for c in range(3):
                 k[..., c] += np.maximum(inv - p['band_b'][i][c], 0.0) * p['band_d'][i][c]
+                if p['edge'][0] > 0.5:  # 輪郭のくっきり (1.5.1): 帯の外側の大きさ ρ1 の平らな形
+                    k[..., c] += np.where(rn * rn * p['band_b'][i][c] < 1.0, p['band_f'][i][c], 0.0)
         return k
     y, x = np.mgrid[-R:R + 1, -R:R + 1].astype(np.float64)
     k = at(x, y)
     near = np.hypot(x, y) < 6.0
+    if p['edge'][0] > 0.5:  # 輪郭のくっきりの平らな形の縁も 4x4 で平均 (シェーダと同じ)
+        r0 = np.hypot(x, y)
+        u = (np.arctan2(y, x) - p['phase'][0]) / p['shape'][0]
+        u -= np.floor(u)
+        b = (1.0 - p['shape'][3]) * p['shape'][1] / np.cos((u - 0.5) * p['shape'][0]) + p['shape'][3]
+        rn = np.where(r0 > 0, r0 * p['shape'][2] / b, 0.0)
+        for i in range(p['area'][3]):
+            for c in range(3):
+                if p['band_f'][i][c] > 0: near |= np.abs(rn - 1.0 / np.sqrt(p['band_b'][i][c])) < 2.5
     acc = np.zeros_like(k)
     for a in range(4):
         for bb in range(4):
@@ -126,6 +138,12 @@ if __name__ == '__main__':
         ({'グロー::種類': 2, '半径': 90.0, '縦横比': 1.6, '角度': 30.0, '筋::有効': 1, '筋::強さ': 1.0}, dict(w=320, h=200)),
         ({'グロー::種類': 2, '半径': 400.0, 'ダウンサンプリング': 2, '品質::ぼかし': 0}, dict(w=480, h=270, is_filter=True)),
         ({'グロー::種類': 2, '半径': 80.0, '絞り::羽根の数': 8.0, '絞り::丸み': 100.0}, dict(w=640, h=360, is_filter=True)),
+        # 輪郭のくっきり (1.5.1)
+        ({'グロー::種類': 2, '半径': 100.0, '絞り::輪郭のくっきり': 30.0}, dict(w=320, h=200, is_filter=True)),
+        ({'グロー::種類': 2, '半径': 160.0, '絞り::羽根の数': 5.0, '絞り::輪郭のくっきり': 100.0}, dict(w=400, h=240, is_filter=True)),
+        ({'グロー::種類': 2, '半径': 50.0, '絞り::羽根の数': 3.0, '絞り::回転': 40.0, '絞り::輪郭のくっきり': 70.0}, dict(w=240, h=160)),
+        ({'グロー::種類': 2, '半径': 120.0, '半径の倍率R': 1.5, '半径の倍率B': 0.6, '絞り::輪郭のくっきり': 60.0}, dict(w=256, h=256, is_filter=True)),
+        ({'グロー::種類': 2, '半径': 150.0, '色収差': 3, '色収差のずれ': 15.0, 'レンズダート::種類': 1, '絞り::輪郭のくっきり': 50.0}, dict(w=300, h=200, is_filter=True)),
     ]
     cases = list(fixed)
     for i in range(max(0, n - len(fixed))):
@@ -135,6 +153,7 @@ if __name__ == '__main__':
         if rng.random() < 0.3: s['ダウンサンプリング'] = rng.choice([1, 2])
         if rng.random() < 0.3: s['色収差'] = rng.choice([1, 2, 3]); s['色収差のずれ'] = 12.0; s['色収差の強さ'] = 30.0
         if rng.random() < 0.3: s['レンズダート::種類'] = 1
+        if rng.random() < 0.5: s['絞り::輪郭のくっきり'] = rng.choice([10.0, 45.0, 100.0])
         cases.append((s, dict(w=rng.choice([160, 320, 512]), h=rng.choice([90, 200, 300]), is_filter=rng.random() < 0.5)))
     bad = 0
     for s, kw in cases:

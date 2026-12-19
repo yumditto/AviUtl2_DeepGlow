@@ -117,6 +117,8 @@ IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const Qua
     p.log2y = log2_of(p.ny);
 
     const double inv_pi_ln4 = 1.0 / (kPi * std::log(4.0));
+    const double edge = std::clamp(finite_or(s.edge, 0.0), 0.0, 1.0);
+    p.edge = static_cast<float>(edge);
     std::array<double, 3> total{}, pos_sum{};
     for (int i = j; i < n && static_cast<int>(p.bands.size()) < kIrisMaxBands; ++i) {
         if (!has_light(i)) continue;
@@ -133,7 +135,9 @@ IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const Qua
             const double width = s_hi - s_lo;
             b.energy[c] = static_cast<float>(e);
             b.inv_rho1_sq[c] = static_cast<float>(1.0 / (rho1 * rho1));
-            b.density[c] = (e > 0.0 && width > 1e-9) ? static_cast<float>(e / width * inv_pi_ln4) : 0.0f;
+            const bool lit = e > 0.0 && width > 1e-9;
+            b.density[c] = lit ? static_cast<float>((1.0 - edge) * e / width * inv_pi_ln4) : 0.0f;
+            b.flat[c] = (lit && edge > 0.0) ? static_cast<float>(edge * e / (kPi * rho1 * rho1)) : 0.0f;
             total[c] += e;
             pos_sum[c] += e * b.pos;
         }
@@ -163,13 +167,23 @@ std::array<double, 3> iris_kernel_at(const IrisPlan& p, double x, double y) {
     for (const auto& b : p.bands) {
         const double m = std::max(static_cast<double>(b.rho0), r);
         const double inv = 1.0 / (m * m);
-        for (std::size_t c = 0; c < 3; ++c) k[c] += std::max(inv - b.inv_rho1_sq[c], 0.0) * b.density[c];
+        for (std::size_t c = 0; c < 3; ++c) {
+            k[c] += std::max(inv - b.inv_rho1_sq[c], 0.0) * b.density[c];
+            if (p.edge > 0.0f && r * r * b.inv_rho1_sq[c] < 1.0) k[c] += b.flat[c];  // r < ρ1
+        }
     }
     return k;
 }
 
 std::array<double, 3> iris_kernel_pixel(const IrisPlan& p, int dx, int dy) {
-    if (std::hypot(dx, dy) >= kIrisSuperRadius) return iris_kernel_at(p, dx, dy);
+    bool fine = std::hypot(dx, dy) < kIrisSuperRadius;
+    if (p.edge > 0.0f) {
+        const double r = iris_norm(p, dx, dy);
+        for (const auto& b : p.bands)
+            for (std::size_t c = 0; c < 3; ++c)
+                if (b.flat[c] > 0.0f && std::fabs(r - 1.0 / std::sqrt(static_cast<double>(b.inv_rho1_sq[c]))) < kIrisEdgeBand) fine = true;
+    }
+    if (!fine) return iris_kernel_at(p, dx, dy);
     std::array<double, 3> k{0.0, 0.0, 0.0};
     for (int a = 0; a < 4; ++a)
         for (int b = 0; b < 4; ++b) {
@@ -185,6 +199,7 @@ std::array<float, 3> iris_wide_scale(const IrisPlan& p, int wide_level) {
         if (b.level >= wide_level)
             for (std::size_t c = 0; c < 3; ++c) part[c] += b.energy[c];
     std::array<float, 3> out{};
+    // 輪郭のくっきりは帯ごとの光の量を変えないので、そのまま
     for (std::size_t c = 0; c < 3; ++c) out[c] = p.energy[c] > 0.0f ? static_cast<float>(part[c] / p.energy[c]) : 0.0f;
     return out;
 }

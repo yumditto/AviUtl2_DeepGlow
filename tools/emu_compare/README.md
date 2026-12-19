@@ -82,12 +82,15 @@ python3 -I tools/emu_compare/memory.py multi "$LUMINA_NEW"   # 大きさの違�
 ```sh
 python3 -I tools/emu_compare/iris_check.py 20                 # 20 通り (決まった 9 通り + ランダム)
 python3 -I tools/emu_compare/iris_samples.py docs/S19_見本.png  # 見本画像 (本物のシェーダで描く)
+IRIS_SET=edge python3 -I tools/emu_compare/iris_samples.py docs/S20_見本.png  # 1.5.1 の輪郭のくっきりの見本
 ```
 
 - iris_check.py: 記録したパスを途中まで流して (replay の `upto`)、FFT に入る前の段の画像と、cs_iris_output の結果を取り出す。
   定数 (cbuffer IrisParams) から同じ式で形を numpy (倍精度) で作り直し、ふつうのたたみ込み (折り返しのない大きさ) をした答えと比べる。
   差が明るさの 0.3% (+ 値の 0.2%) を超える画素が 0 で、光の元の範囲の中に NaN (書いていない所) が無く、出力に NaN が無ければ OK
 - replay.py は 1.5.0 から、glow.hlsl 以外のシェーダ (iris.hlsl) と、R32G32B32A32_FLOAT の作業用テクスチャも扱う
+- 1.5.1 で絞りの定数が 1184 バイトになったので、replay.py の定数の置き場を 1 回 2048 バイトにした (前は 1024 で、はみ出した分が読めなかった)
+- 1.4.7 と比べるときの `LUMINA_NEW_ITEMS` は 1.5.1 から `絞り::羽根の数,絞り::丸み,絞り::回転,絞り::輪郭のくっきり`
 
 ## 限界
 

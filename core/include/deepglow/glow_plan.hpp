@@ -110,6 +110,7 @@ struct IrisSettings {
     int blades = 6;             // 羽根の数 (3〜16。多角形の角の数)
     double roundness = 0.0;     // 丸み 0〜1 (1 = 円)
     double rotation_deg = 0.0;  // 回転 (度。1 つ目の角は真上、正で時計回り)
+    double edge = 0.0;          // 輪郭のくっきり 0〜1 (1.5.1)。帯ごとに、光の量のこの割合を帯の外側の大きさの平らな形 (縁がくっきり) にする
 };
 
 struct GlowSettings {
@@ -174,15 +175,20 @@ struct GlowLayer {
 //     核(r) = Σ帯 密度 × (1 / max(ρ0, r)² - 1 / ρ1²)₊   (密度 = 帯の光の量 / (帯の幅 × π ln 4))
 //   になり、段の境目で光が飛ばない。いちばん外側の段は半径の端数で帯を短くする (半径を動かしても大きさが飛ばない)。
 //   物差しは、多角形 (丸みで円に近づける) を面積 π になるよう縮めたもの (どの形でも光の広がりがほぼ同じ)。
+//   輪郭のくっきり (1.5.1) k: 帯ごとに、なめらかな分を (1 - k) 倍し、残り k をその帯の外側の大きさ ρ1 の平らな形 (縁がくっきり) にする
+//     核(r) += Σ帯 k × 帯の光の量 / (π ρ1²)   (r < ρ1)。段ごとの光の量は変わらない (芯の光も残り、大きさの違う形が重なる)。
+//     k = 0 なら 1.5.0 と同じ
 // FFT は 2 の累乗の大きさ (品質で上限 512 / 1024)。段 j の大きさ + 核の届く範囲が入る段のうち、いちばん細かい段を選ぶ
 inline constexpr int kIrisMaxBands = 16;
 inline constexpr double kIrisSuperRadius = 6.0;  // 核の中心からこの距離 (px) 未満の画素は 4x4 で平均する (シェーダと同じ)
+inline constexpr double kIrisEdgeBand = 2.5;     // 輪郭のくっきり: 物差しで縁からこれ未満の画素も 4x4 で平均する (シェーダと同じ)
 
 struct IrisBand {
     int level = 0;              // 段 i
     float rho0 = 0.0f;          // 帯の内側の絞りの大きさ (段 j の px)
     float inv_rho1_sq[3] = {};  // 帯の外側の大きさ ρ1 の 1 / ρ1² (R, G, B。外側の段は色ごとに違うことがある)
-    float density[3] = {};      // 光の量 / (帯の幅 × π ln 4)
+    float density[3] = {};      // 光の量 / (帯の幅 × π ln 4) × (1 - 輪郭のくっきり)
+    float flat[3] = {};         // 輪郭のくっきり (1.5.1): 平らな形の値 = くっきり × 光の量 / (π ρ1²) (r < ρ1)
     float energy[3] = {};       // 帯の光の量 (= 段の重み weights_rgb)
     float pos = 0.0f;           // 段の位置 (level_pos)
 };
@@ -197,6 +203,7 @@ struct IrisPlan {
     std::vector<IrisBand> bands; // 段 j 以上 (最大 kIrisMaxBands)
     std::array<float, 3> energy{0.0f, 0.0f, 0.0f};    // 帯の光の量の和 (核の合計をこれに合わせる)
     std::array<float, 3> mean_pos{0.0f, 0.0f, 0.0f};  // 段の位置の、光の量での平均 (色収差のずらしに使う)
+    float edge = 0.0f;           // 輪郭のくっきり (1.5.1)。0 より大きいと帯の flat を使う
     // 形: 物差し r = |q| × shape_scale / b(ψ)、b(ψ) = lerp(apothem / cos ψ, 1, roundness)、
     // ψ = ((角度 - phase) を sector で割った余り) - sector / 2 (1 つ目の角が phase の向き)
     int blades = 6;

@@ -31,9 +31,11 @@ cbuffer IrisParams : register(b0) {
     float4 ir_energy;  // 帯の光の量 (R, G, B)。核の合計をこれに合わせる
     float4 ir_wide;    // 広い光 = 結果 × これ (R, G, B)
     float4 ir_ca;      // 色収差: 平行 = (R のずれ u, v, B のずれ u, v) [uv] / 放射状 = (R の率, B の率, 中心の uv x, y)
+    float4 ir_edge;    // 輪郭のくっきり (1.5.1): x = 1 なら帯ごとの平らな形 (ir_band_f) を足す
     float4 ir_band_a[16];  // 帯ごと (ρ0 [段 j の px], -, -, -)
     float4 ir_band_b[16];  // 帯ごと (1 / ρ1² の R, G, B, -)
     float4 ir_band_d[16];  // 帯ごと (密度 R, G, B, -)
+    float4 ir_band_f[16];  // 帯ごと (輪郭のくっきりの平らな形の値 R, G, B, -。r < ρ1 で足す)
 };
 
 groupshared float4 ir_buf[1024];
@@ -86,14 +88,32 @@ float3 kernel_at(float2 q) {
     for (int i = 0; i < nb; ++i) {
         float m = max(ir_band_a[i].x, r);
         k += max(1.0 / (m * m) - ir_band_b[i].rgb, float3(0.0, 0.0, 0.0)) * ir_band_d[i].rgb;
+        // 輪郭のくっきり (1.5.1): 帯の外側の大きさ ρ1 の平らな形 (core の iris_kernel_at と同じ)
+        if (ir_edge.x > 0.5) {
+            float3 t = r * r * ir_band_b[i].rgb;  // < 1 なら r < ρ1
+            if (t.r < 1.0) k.r += ir_band_f[i].r;
+            if (t.g < 1.0) k.g += ir_band_f[i].g;
+            if (t.b < 1.0) k.b += ir_band_f[i].b;
+        }
     }
     return k;
 }
 
-// 核の画素の値。中心の近く (6px 未満) は値が急に変わるので 4x4 で平均する (core の iris_kernel_pixel と同じ)
+// 核の画素の値。中心の近く (6px 未満) と、輪郭のくっきりの平らな形の縁 (物差しで 2.5 未満) は値が急に変わるので
+// 4x4 で平均する (core の iris_kernel_pixel と同じ)
 float3 kernel_pixel(int2 d) {
     float2 q = float2(d);
-    if (length(q) >= 6.0) return kernel_at(q);
+    bool fine = length(q) < 6.0;
+    if (ir_edge.x > 0.5) {
+        float r = aperture_norm(q);
+        int nb = ir_area.w;
+        for (int i = 0; i < nb; ++i) {
+            float3 gap = abs(float3(r, r, r) - 1.0 / sqrt(ir_band_b[i].rgb));
+            float3 f = ir_band_f[i].rgb;
+            if ((f.r > 0.0 && gap.r < 2.5) || (f.g > 0.0 && gap.g < 2.5) || (f.b > 0.0 && gap.b < 2.5)) fine = true;
+        }
+    }
+    if (!fine) return kernel_at(q);
     float3 s = float3(0.0, 0.0, 0.0);
     for (int a = 0; a < 4; ++a) {
         for (int b = 0; b < 4; ++b) s += kernel_at(q + (float2(b, a) + 0.5) / 4.0 - 0.5);
