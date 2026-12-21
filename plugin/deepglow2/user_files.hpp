@@ -6,7 +6,7 @@
 
 namespace deepglow::win {
 
-// ドキュメント\Lumina Glow\プリセット (無ければ作る)。作れなければ空
+// ドキュメント\LuminousGlow\プリセット (無ければ作る)。作れなければ空
 std::wstring user_preset_folder();
 // ファイルを丸ごと読む (8 MB まで)。読めなければ false
 bool read_whole_file(const std::wstring& path, std::string& out);

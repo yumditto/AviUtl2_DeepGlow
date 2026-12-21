@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from emu_d3d import Emu
 import replay
 
-NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminaGlow.auf2')
+NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminousGlow.auf2')
 W, H = 480, 270
 EXPOSURE = float(os.environ.get('IRIS_EXPOSURE', '3.5'))
 FONT = '/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf'

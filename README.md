@@ -1,9 +1,9 @@
-# Lumina Glow for AviUtl2 (旧称 DeepGlow2)
+# LuminousGlow for AviUtl2 (旧称 Lumina Glow・DeepGlow2)
 
 AviUtl ExEdit2 用のフィルタプラグイン (.auf2)。After Effects の Deep Glow 2 に相当するグローを目指す。
 オブジェクトのフィルタ効果としても、フィルタオブジェクト (画面全体) としても使う。専用のウィンドウは持たない。
 
-**現在: 1.6.1 (自作プリセットの保存・読み込み。保存先と名前を選べる)。** 実機での確認手順は [docs/S21_実機確認.md](docs/S21_実機確認.md) (輪郭のくっきりは [S20](docs/S20_実機確認.md)、絞りは [S19](docs/S19_実機確認.md)、並びと名前は [S18](docs/S18_実機確認.md)、メモリは [S17](docs/S17_実機確認.md)、軽量化は [S16](docs/S16_実機確認.md)、作り直しは [S15](docs/S15_実機確認.md))、使い方は [docs/説明書.md](docs/説明書.md)。
+**現在: 1.7.0 (名前を LuminousGlow に変え、アナモルフィックの「色の種類」を足した版)。** 実機での確認手順は [docs/S22_実機確認.md](docs/S22_実機確認.md) (自作プリセットは [S21](docs/S21_実機確認.md)、輪郭のくっきりは [S20](docs/S20_実機確認.md)、絞りは [S19](docs/S19_実機確認.md)、並びと名前は [S18](docs/S18_実機確認.md)、メモリは [S17](docs/S17_実機確認.md)、軽量化は [S16](docs/S16_実機確認.md)、作り直しは [S15](docs/S15_実機確認.md))、使い方は [docs/説明書.md](docs/説明書.md)。
 
 > **1.4.1 以降は作り直した版です。実機の GPU では 1.4.0 と並べて確かめていないので、見た目が少しずれる可能性は残っています。**
 > 1.0.0〜1.4.0 のソースは作業環境の移動で失われたため、残っていた S7 のソースから作り直しました。
@@ -53,7 +53,8 @@ third_party/aviutl2_sdk/  AviUtl ExEdit2 Plugin SDK のヘッダ (MIT。VERSION.
 | S18 | 1.4.5〜1.4.7: グループをよく使う順に並べ替え・プリセットの名前を元の意味のカタカナ英語に (値・見た目は同じ) | |
 | S19 | 1.5.0: 絞り (アイリス)。光をレンズの絞りの形 (羽根の数・丸み・回転) に広げる。FFT のたたみ込み | Iris |
 | S20 | 1.5.1: 絞りの輪郭のくっきり。段ごとに縁のくっきりした多角形を重ねる | Iris |
-| S21 | 1.6.0〜1.6.1: 自作プリセット。設定をファイル (.lgpreset) に保存し (1.6.1 で保存先・名前を選べるように)、「カスタム (ファイル)」で読み込む ← 今ここ | - |
+| S21 | 1.6.0〜1.6.1: 自作プリセット。設定をファイル (.lgpreset) に保存し (1.6.1 で保存先・名前を選べるように)、「カスタム (ファイル)」で読み込む | - |
+| S22 | 1.7.0: 名前を LuminousGlow に。アナモルフィックの色の種類 (指定の色 / 元画像) ← 今ここ | - |
 
 ## ビルド
 
@@ -63,7 +64,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 
 # プラグイン (Windows, MSVC)
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 && cmake --build build --config Release
-# → build/plugin/Release/LuminaGlow.auf2 と LuminaGlow_NoButtons.auf2
+# → build/plugin/Release/LuminousGlow.auf2 と LuminousGlow_NoButtons.auf2
 
 # プラグインのコンパイル確認 (Linux → MinGW)
 cmake -S . -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/mingw-w64-x86_64.cmake -DDEEPGLOW_BUILD_TESTS=OFF

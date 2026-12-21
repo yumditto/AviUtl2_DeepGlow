@@ -30,6 +30,7 @@ TEST_CASE("user_preset: 見出しの無いファイルは読まない。LF・空
     std::vector<UserPresetEntry> out;
     CHECK(!parse_user_preset("", out));
     CHECK(!parse_user_preset("半径=100\n", out));
+    CHECK(!parse_user_preset("[Other プリセット]\n半径=100\n", out));
     CHECK(!parse_user_preset("\x89PNG\r\n\x1a\n", out));
     CHECK(parse_user_preset("\n# memo\n[Lumina Glow プリセット]\n\n  半径 = 300.5  \n; x\nだめな行\n=1\n露出=1\n半径=10\n", out));
     CHECK(out.size() == 2);
@@ -40,8 +41,10 @@ TEST_CASE("user_preset: 見出しの無いファイルは読まない。LF・空
         CHECK(out[1].value == "1");
     }
     // 見出しだけ (中身なし) は読めるが空
-    CHECK(parse_user_preset("[Lumina Glow プリセット]\r\n", out));
+    CHECK(parse_user_preset("[LuminousGlow プリセット]\r\n", out));
     CHECK(out.empty());
+    // 1.6.x (名前を変える前) の見出しも読む
+    CHECK(parse_user_preset("\xEF\xBB\xBF[Lumina Glow プリセット]\r\n半径=5\r\n", out) && out.size() == 1);
 }
 
 TEST_CASE("user_preset: 改行を含む値・= を含む設定名は 1 行の形を壊さない") {

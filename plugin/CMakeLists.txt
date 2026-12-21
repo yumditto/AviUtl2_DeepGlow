@@ -52,7 +52,7 @@ set(_plugin_sources
   deepglow2/gpu/gpu_timer.cpp
   deepglow2/gpu/pipeline.cpp
 )
-# 通常版 (LuminaGlow.auf2) と、ボタン・プリセットを外した版 (LuminaGlow_NoButtons.auf2。S9)
+# 通常版 (LuminousGlow.auf2) と、ボタン・プリセットを外した版 (LuminousGlow_NoButtons.auf2。S9)。1.7.0 で Lumina Glow から名前を変えた
 function(deepglow_plugin target output)
   add_library(${target} SHARED ${_plugin_sources})
   set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME "${output}" SUFFIX ".auf2")
@@ -65,8 +65,8 @@ function(deepglow_plugin target output)
     target_link_options(${target} PRIVATE -static -static-libgcc -static-libstdc++ -s)
   endif()
 endfunction()
-deepglow_plugin(deepglow2 LuminaGlow)
-deepglow_plugin(deepglow2_nobuttons LuminaGlow_NoButtons)
+deepglow_plugin(deepglow2 LuminousGlow)
+deepglow_plugin(deepglow2_nobuttons LuminousGlow_NoButtons)
 target_compile_definitions(deepglow2_nobuttons PRIVATE DEEPGLOW_NO_BUTTONS)
 if(MINGW)
   # ボタンなし版は std::string を直接使わないので、リンカが文字列の関数を libstdc++ の sstream (ロケール一式) から

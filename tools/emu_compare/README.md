@@ -103,6 +103,11 @@ python3 -I tools/emu_compare/user_preset_check.py   # 保存 → 適用で値が
   窓はボタンの呼び出しのあとにスレッドのタイマー (SetTimer) で出すので、`e.fire_timers()` で本体のメッセージの処理の代わりをする
 - 1.5.1 と比べるときの `LUMINA_NEW_ITEMS` は `プリセット::ファイル,プリセット::設定を保存`
 
+## 1.7.0 (名前を LuminousGlow に)
+
+- ファイルは `LuminousGlow.auf2`。比べるときのログの頭 (`[LuminousGlow]`) と、情報の文字列の名前の違いは compare.py の norm_log で問わない
+- 1.6.1 と比べるときの `LUMINA_NEW_ITEMS` は `筋::色の種類`
+
 ## 限界
 
 - sweep.py・buttons.py はシェーダそのものは動かさない (シェーダの文が同じことは別に確かめる)。シェーダを変えた版どうしは pixels.py で比べる

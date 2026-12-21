@@ -4,7 +4,7 @@ from emu_d3d import Emu
 
 # 比べる 2 つの .auf2 (環境変数で指定)。ORIG = 基準 (1.4.0 の配布物)、NEW = 作り直した版
 ORIG = os.environ.get('LUMINA_ORIG', 'LuminaGlow_v1.4.0.auf2')
-NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminaGlow.auf2')
+NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminousGlow.auf2')
 
 F4 = ['p0', 'p1', 'l0_m', 'l0_c', 'l0_s', 'l1_m', 'l1_c', 'l1_s', 'streak_color', 'tint', 'dirt_m', 'dirt_c', 'dirt_s', 'dirt_p',
       'rays_color', 'pmask_a', 'pmask_b', 'cs_p', 'cs_to0', 'cs_to1', 'cs_to2', 'cs_from0', 'cs_from1', 'cs_from2', 'luma_in', 'luma_w',
@@ -63,7 +63,10 @@ NEW_ITEMS = set(filter(None, os.environ.get('LUMINA_NEW_ITEMS', '').split(',')))
 
 def norm_log(line):
     # 1.5.0 の診断のログは末尾に絞りの計画が付く。絞りを使っていなければ消して比べる
-    return line.replace(' | 絞り: 段=-1 FFT=0x0 帯=0', '') if isinstance(line, str) else line
+    # 1.7.0 で名前を変えた (ログの頭 [LuminousGlow])。名前は問わずに比べる
+    if not isinstance(line, str): return line
+    return line.replace(' | 絞り: 段=-1 FFT=0x0 帯=0', '').replace('[LuminousGlow] ', '[Lumina Glow] ').replace(
+        'LuminousGlow for AviUtl2', 'Lumina Glow for AviUtl2')
 
 
 class Pair:

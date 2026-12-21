@@ -2,7 +2,7 @@
 
 本体の .auf2 を疑似 CPU で動かし、ボタンを押す。ファイルは emu_d3d の仮のファイル置き場 (e.vfs) に書かれる。
   1. 保存 (1.6.1): ボタンでは値を読むだけで、呼び出しのあと (タイマー) に「名前を付けて保存」の窓を出し、選んだ場所に
-     プリセット・診断のほかの項目を「設定名=値」で書く。初めはドキュメント\Lumina Glow\プリセット、次からは前のフォルダ。キャンセルでは何も書かない
+     プリセット・診断のほかの項目を「設定名=値」で書く。初めはドキュメント\LuminousGlow\プリセット、次からは前のフォルダ。キャンセルでは何も書かない
   2. 適用: ファイルの値に戻る。ファイルに無い項目は初期値。プリセット・診断は書かない
   3. 無いファイル・違うファイル・ファイル未選択では何も書かない
 
@@ -12,7 +12,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from emu_d3d import Emu
 
-NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminaGlow.auf2')
+NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminousGlow.auf2')
 bad = 0
 def check(cond, what):
     global bad
@@ -24,7 +24,7 @@ groups = {n: g for t, n, g, a in e._raw_items()}
 check(e.select_options('プリセット::種類')[-1] == ('カスタム (ファイル)', 100), '種類の最後が「カスタム (ファイル)」(値 100)')
 hv = {'半径': '250.0', 'グロー::種類': '絞り (アイリス)', '絞り::羽根の数': '5', '光条::色': 'ffcc88',
       'レンズダート::画像': 'C:\\a b\\写真\\dirt=1.png', '診断::ログ': '1', 'プリセット::種類': 'ネオン'}
-folder = e.docs + '\\Lumina Glow\\プリセット'
+folder = e.docs + '\\LuminousGlow\\プリセット'
 name = 'D:\\私のプリセット\\きらきら.lgpreset'
 e.vdirs.add('D:\\私のプリセット')
 e.save_choice = name
@@ -38,7 +38,7 @@ check(dlg.get('dir') == folder and dlg.get('name') == 'プリセット_2026-12-1
 check(dlg.get('owner') == 0x4242 and dlg.get('defext') == 'lgpreset' and dlg.get('flags', 0) & 0x2, '窓の持ち主・拡張子・上書きの確認 (OFN_OVERWRITEPROMPT)')
 check(list(e.vfs) == [name], f'選んだ場所に保存: {list(e.vfs)}')
 text = e.vfs.get(name, b'').decode('utf-8')
-check(text.startswith('\ufeff[Lumina Glow プリセット]\r\n'), '見出し (BOM 付き UTF-8・CRLF)')
+check(text.startswith('\ufeff[LuminousGlow プリセット]\r\n'), '見出し (BOM 付き UTF-8・CRLF)')
 body = dict(l.split('=', 1) for l in text.split('\r\n')[2:] if '=' in l)
 check(body == {k: v for k, v in hv.items() if groups.get(k) not in ('プリセット', '診断')}, f'中身: {body}')
 check(any('設定をプリセットに保存した' in l and name in l for l in e.log), f'ログ: {e.log}')

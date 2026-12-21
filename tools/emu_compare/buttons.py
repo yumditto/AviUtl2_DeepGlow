@@ -31,6 +31,7 @@ def press2(n, hv):
     hb = dict(hv)
     if hb.get('プリセット::種類') in A2B: hb['プリセット::種類'] = A2B[hb['プリセット::種類']]
     ca, la = P.a.press(n, hv); cb, lb = P.b.press(n, hb)
+    lb = [norm_log(str(l)) for l in lb]  # 1.7.0 の名前の変更 (ログの頭) は問わない
     cb, lb = _drop_new(cb, lb)
     if not SAME_ORDER:
         ca, cb = sorted(ca, key=repr), sorted(cb, key=repr)

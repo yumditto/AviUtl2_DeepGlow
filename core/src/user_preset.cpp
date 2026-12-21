@@ -7,7 +7,8 @@
 namespace deepglow {
 
 namespace {
-const std::string kHeader = "[Lumina Glow プリセット]";
+const std::string kHeader = "[LuminousGlow プリセット]";
+const std::string kHeaderOld = "[Lumina Glow プリセット]";  // 1.6.x (名前を変える前) のファイルも読む
 
 std::string trim(const std::string& s) {
     std::size_t a = 0, b = s.size();
@@ -29,7 +30,7 @@ bool user_preset_includes_group(const std::wstring& group) { return group != L"�
 
 std::string format_user_preset(const std::vector<UserPresetEntry>& entries, const std::wstring& version) {
     std::string out = "\xEF\xBB\xBF" + kHeader + "\r\n";
-    out += "# Lumina Glow " + to_utf8(version) + " で保存。「設定名=値」を 1 行ずつ。プリセットの「カスタム (ファイル)」で読み込む\r\n";
+    out += "# LuminousGlow " + to_utf8(version) + " で保存。「設定名=値」を 1 行ずつ。プリセットの「カスタム (ファイル)」で読み込む\r\n";
     for (const auto& e : entries) {
         const std::string key = one_line(to_utf8(e.key));
         if (key.empty() || key.find('=') != std::string::npos) continue;
@@ -51,7 +52,7 @@ bool parse_user_preset(const std::string& text, std::vector<UserPresetEntry>& ou
         pos = end + 1;
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
         if (!header) {
-            if (line != kHeader) return false;  // 1 つ目の中身のある行が見出しでなければ違うファイル
+            if (line != kHeader && line != kHeaderOld) return false;  // 1 つ目の中身のある行が見出しでなければ違うファイル
             header = true;
             continue;
         }

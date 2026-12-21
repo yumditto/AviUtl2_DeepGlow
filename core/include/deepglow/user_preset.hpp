@@ -1,6 +1,6 @@
 #pragma once
 // 自作プリセット (1.6.0): 今の設定をファイルに保存し、プリセットの「カスタム (ファイル)」で読み込む。
-// ファイルは UTF-8 (BOM 付き)・CRLF のテキスト。1 行目の見出しで Lumina Glow のプリセットだと分かるようにし、
+// ファイルは UTF-8 (BOM 付き)・CRLF のテキスト。1 行目の見出しで LuminousGlow のプリセットだと分かるようにし、
 // あとは「設定名=値」を 1 行ずつ。値は本体が返す文字列 (エイリアスと同じ書き方) のまま
 #include <string>
 #include <vector>
@@ -20,7 +20,7 @@ bool user_preset_includes_group(const std::wstring& group);
 
 // ファイルの中身 (UTF-8 BOM・CRLF)。version は書いた版 (見出しのあとに入れるだけ)
 std::string format_user_preset(const std::vector<UserPresetEntry>& entries, const std::wstring& version);
-// 読む。見出しが無ければ false (Lumina Glow のプリセットではない)。BOM・LF だけの改行・空行・# の行・前後の空白は許す。
+// 読む。見出しが無ければ false (LuminousGlow のプリセットではない。1.6.x の「Lumina Glow」の見出しも読む)。BOM・LF だけの改行・空行・# の行・前後の空白は許す。
 // 同じ設定名が 2 回あれば後の値。= の無い行は飛ばす
 bool parse_user_preset(const std::string& text, std::vector<UserPresetEntry>& out);
 

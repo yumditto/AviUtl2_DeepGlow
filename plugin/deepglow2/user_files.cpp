@@ -20,7 +20,7 @@ std::wstring user_preset_folder() {
     if (SUCCEEDED(SHGetKnownFolderPath(kFolderDocuments, 0, nullptr, &docs)) && docs) base = docs;
     if (docs) CoTaskMemFree(docs);
     if (base.empty()) return L"";
-    const std::wstring app = base + L"\\Lumina Glow";
+    const std::wstring app = base + L"\\LuminousGlow";
     const std::wstring dir = app + L"\\プリセット";
     CreateDirectoryW(app.c_str(), nullptr);  // すでにあれば失敗するが、それでよい
     CreateDirectoryW(dir.c_str(), nullptr);
@@ -70,7 +70,7 @@ bool ask_save_path(HWND owner, const std::wstring& initial_dir, const std::wstri
                    std::wstring& error) {
     std::vector<wchar_t> buf(32768, L'\0');
     default_name.copy(buf.data(), std::min<std::size_t>(default_name.size(), buf.size() - 1));
-    static const wchar_t filter[] = L"Lumina Glow プリセット (*.lgpreset)\0*.lgpreset\0すべて (*.*)\0*.*\0";
+    static const wchar_t filter[] = L"LuminousGlow プリセット (*.lgpreset)\0*.lgpreset\0すべて (*.*)\0*.*\0";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = (owner && IsWindow(owner)) ? owner : nullptr;
@@ -79,7 +79,7 @@ bool ask_save_path(HWND owner, const std::wstring& initial_dir, const std::wstri
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrInitialDir = initial_dir.empty() ? nullptr : initial_dir.c_str();
-    ofn.lpstrTitle = L"Lumina Glow: 設定を保存";
+    ofn.lpstrTitle = L"LuminousGlow: 設定を保存";
     ofn.lpstrDefExt = L"lgpreset";
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
     if (GetSaveFileNameW(&ofn)) {

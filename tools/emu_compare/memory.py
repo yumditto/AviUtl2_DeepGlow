@@ -1,7 +1,7 @@
 """作業用テクスチャがどれだけ残るかを数える (S17)。疑似 GPU で AddRef / Release を数えて、生きているテクスチャの量を出す。
 
-  python3 -I tools/emu_compare/memory.py drag  path/to/LuminaGlow.auf2   # 半径のスライダーを 100 → 900 → 100 と動かす
-  python3 -I tools/emu_compare/memory.py multi path/to/LuminaGlow.auf2   # 大きさの違うオブジェクト 3 つを毎フレーム描く
+  python3 -I tools/emu_compare/memory.py drag  path/to/LuminousGlow.auf2   # 半径のスライダーを 100 → 900 → 100 と動かす
+  python3 -I tools/emu_compare/memory.py multi path/to/LuminousGlow.auf2   # 大きさの違うオブジェクト 3 つを毎フレーム描く
 
 1.4.3 まではスライダーを動かすと値ごとのテクスチャが溜まった (drag で 2.3 GB のまま)。
 1.4.4 では、戻すと今の大きさの分だけになり (12 MB)、multi では作り直しが起きない (1.4.0 と同じ 34 枚)

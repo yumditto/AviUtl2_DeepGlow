@@ -1,5 +1,5 @@
 //----------------------------------------------------------------------------------
-//  Lumina Glow for AviUtl ExEdit2  (旧称 DeepGlow2)
+//  LuminousGlow for AviUtl ExEdit2  (1.7.0 で Lumina Glow から名前を変えた。旧称 DeepGlow2)
 //
 //  オブジェクトのフィルタ効果としても、フィルタオブジェクト (画面全体) としても使う。
 //  オブジェクトのときは、光が切れないよう半径に合わせて画像を広げる (余白)。
@@ -42,8 +42,8 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.6.1"
-#define DG_LOG L"[Lumina Glow] "
+#define DG_VERSION L"1.7.0"
+#define DG_LOG L"[LuminousGlow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
 #define DG_BUTTON(x)
@@ -80,7 +80,7 @@ auto group_preset = FILTER_ITEM_GROUP(L"プリセット", false);
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
 constexpr wchar_t kUserPresetName[] = L"カスタム (ファイル)";
-constexpr wchar_t kUserPresetFilter[] = L"Lumina Glow プリセット (*.lgpreset)\0*.lgpreset\0すべて (*.*)\0*.*\0";
+constexpr wchar_t kUserPresetFilter[] = L"LuminousGlow プリセット (*.lgpreset)\0*.lgpreset\0すべて (*.*)\0*.*\0";
 // 選択肢の名前は core の presets() の名前 (1.4.5〜1.4.7 で変更。値 0〜10 は同じ)。1.6.0 で「カスタム (ファイル)」(値 100) を足した
 FILTER_ITEM_SELECT::ITEM* preset_kind_list = [] {
     static std::vector<FILTER_ITEM_SELECT::ITEM> list;
@@ -185,6 +185,9 @@ auto streak_strength = FILTER_ITEM_TRACK(L"筋::強さ", 0.0, -10.0, 10.0, 0.01)
 auto streak_length = FILTER_ITEM_TRACK(L"筋::長さ", 3.0, 0.1, 20.0, 0.01);
 auto streak_thickness = FILTER_ITEM_TRACK(L"筋::太さ", 0.35, 0.0, 1.0, 0.001);
 auto streak_angle = FILTER_ITEM_TRACK(L"筋::角度", 0.0, -360.0, 360.0, 0.01);
+// 1.7.0: 筋の色の決め方。指定の色 (初期値) = 今までどおり光の色に「色」を掛ける / 元画像 = 光 (元画像) の色のまま
+FILTER_ITEM_SELECT::ITEM streak_color_mode_list[] = {{L"指定の色", 0}, {L"元画像", 1}, {nullptr, 0}};
+auto streak_color_mode = FILTER_ITEM_SELECT(L"筋::色の種類", 0, streak_color_mode_list);
 auto streak_color = FILTER_ITEM_COLOR(L"筋::色", 0, PIXEL_RGBA::FROM_CODE(0x4a8cff));
 auto streak_threshold = FILTER_ITEM_TRACK(L"筋::しきい値", 0.5, 0.0, 1.0, 0.001);
 auto streak_twinkle = FILTER_ITEM_TRACK(L"筋::瞬き", 0.0, 0.0, 100.0, 0.1);
@@ -197,6 +200,7 @@ auto hide_19 = FILTER_ITEM_HIDE_RULE(L"筋::色", L"筋::有効", Op::EQUAL, 0);
 auto hide_20 = FILTER_ITEM_HIDE_RULE(L"筋::しきい値", L"筋::有効", Op::EQUAL, 0);
 auto hide_21 = FILTER_ITEM_HIDE_RULE(L"筋::瞬き", L"筋::有効", Op::EQUAL, 0);
 auto hide_22 = FILTER_ITEM_HIDE_RULE(L"筋::瞬きの速さ", L"筋::有効", Op::EQUAL, 0);
+auto hide_82 = FILTER_ITEM_HIDE_RULE(L"筋::色の種類", L"筋::有効", Op::EQUAL, 0);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_streak = FILTER_ITEM_BUTTON(L"アナモルフィック::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"アナモルフィック"); });
 #endif
@@ -408,9 +412,9 @@ void* items[] = {
     &group_flicker, &flicker_type, &flicker_strength, &flicker_speed, &flicker_seed, &flicker_source,
     &flicker_per_object, &hide_62, &hide_63, &hide_64, &hide_65, &hide_66, DG_BUTTON(&reset_flicker)
     &group_twinkle, &twinkle_cell, &twinkle_seed, DG_BUTTON(&reset_twinkle)
-    &group_streak, &streak_on, &streak_strength, &streak_length, &streak_thickness, &streak_angle, &streak_color,
+    &group_streak, &streak_on, &streak_strength, &streak_length, &streak_thickness, &streak_angle, &streak_color_mode, &streak_color,
     &streak_threshold, &streak_twinkle, &streak_twinkle_speed, &hide_15, &hide_16, &hide_17, &hide_18, &hide_19,
-    &hide_20, &hide_21, &hide_22, DG_BUTTON(&reset_streak)
+    &hide_20, &hide_21, &hide_22, &hide_82, DG_BUTTON(&reset_streak)
     &group_dirt, &dirt_mode, &dirt_file, &dirt_strength, &dirt_scale, &dirt_seed, &dirt_twinkle,
     &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59, &hide_60, &hide_61, DG_BUTTON(&reset_dirt)
     &group_rays, &rays_on, &rays_count, &rays_strength, &rays_length, &rays_thickness, &rays_falloff, &rays_angle,
@@ -430,9 +434,9 @@ void* items[] = {
 
 FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_FILTER,
-    L"Lumina Glow",
+    L"LuminousGlow",  // 1.7.0 で変えた (エフェクトの名前。前の版の場面は effect.name=Lumina Glow なので、この版では読めない)
     L"光効果",
-    L"Lumina Glow for AviUtl2 version " DG_VERSION,
+    L"LuminousGlow for AviUtl2 version " DG_VERSION,
     items,
     func_proc_video,
     nullptr,  // 音声は扱わない
@@ -620,7 +624,7 @@ void finish_save_user_preset() {
     const PendingSave p = std::move(g_pending_save);
     g_pending_save = {};
     std::wstring dir = g_last_preset_dir;
-    if (dir.empty()) dir = user_preset_folder();  // 初めはドキュメント\Lumina Glow\プリセット (無ければ作る)
+    if (dir.empty()) dir = user_preset_folder();  // 初めはドキュメント\LuminousGlow\プリセット (無ければ作る)
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
     local_time(y, mo, d, h, mi, s);
     std::wstring path, error;
@@ -655,7 +659,7 @@ void apply_user_preset(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect)
     if (!read_whole_file(path, text)) return log_error(DG_LOG L"カスタムプリセット: ファイルを読めなかった (%ls)", path.c_str());
     std::vector<deepglow::UserPresetEntry> entries;
     if (!deepglow::parse_user_preset(text, entries))
-        return log_error(DG_LOG L"カスタムプリセット: Lumina Glow のプリセットのファイルではない (%ls)", path.c_str());
+        return log_error(DG_LOG L"カスタムプリセット: LuminousGlow のプリセットのファイルではない (%ls)", path.c_str());
     std::vector<Target> plan(g_items.size());
     std::vector<bool> use(g_items.size(), false);
     for (std::size_t i = 0; i < g_items.size(); ++i)
@@ -1086,7 +1090,9 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         cp.tint[3] = static_cast<float>(std::clamp(tint_strength.value, 0.0, 1.0));
     }
     // 筋・光条・光芒の色 × 強さ × 露出 × 出現・ちらつき (強さと露出は足してから 2 の累乗。1.4.0 と同じ丸めになる)
-    set_color(cp.streak_color, color_of(cs, streak_color), std::exp2(streak_strength.value + exposure.value) * light_gain);
+    // 元画像 (1.7.0) は白 = 光の色をそのまま使う
+    const deepglow::Rgb streak_rgb = streak_color_mode.value == 1 ? deepglow::cs_color8(cs, 255, 255, 255) : color_of(cs, streak_color);
+    set_color(cp.streak_color, streak_rgb, std::exp2(streak_strength.value + exposure.value) * light_gain);
     set_color(cp.rays_color, color_of(cs, rays_color), std::exp2(rays_strength.value + exposure.value) * light_gain);
     if (shine_active) {
         set_color(cp.shine_color, color_of(cs, shine_color), 2.0 * std::exp2(shine_strength.value + exposure.value) * light_gain);
