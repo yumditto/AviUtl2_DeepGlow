@@ -55,6 +55,15 @@ bool write_whole_file(const std::wstring& path, const std::string& data) {
     return ok;
 }
 
+bool file_stamp(const std::wstring& path, std::uint64_t& time, std::uint64_t& size) {
+    time = size = 0;
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return false;
+    time = (static_cast<std::uint64_t>(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
+    size = (static_cast<std::uint64_t>(d.nFileSizeHigh) << 32) | d.nFileSizeLow;
+    return true;
+}
+
 void local_time(int& year, int& month, int& day, int& hour, int& minute, int& second) {
     SYSTEMTIME t{};
     GetLocalTime(&t);

@@ -5,6 +5,7 @@
 // 核の式と段 j・FFT の大きさの決め方は core の IrisPlan (glow_plan.hpp)。
 //
 //   cs_iris_kernel   : 核を作り、行ごとに FFT (1 グループ = 1 行)
+//   cs_iris_kernel_image : 核の形を画像の表 (tex2) から作るもの (1.8.0。ほかは cs_iris_kernel と同じ)
 //   cs_iris_source   : 段 j の画像 (tex0) を、行ごとに FFT (光の元の範囲 ir_rect と段 j の外は 0 で埋める)
 //   cs_iris_cols     : 列ごとに FFT (核・画像で共通。1 グループ = 1 列)
 //   cs_iris_multiply : 画像 (tex0) と核 (tex1) の周波数を掛け (核の合計を帯の光の量に合わせる)、列ごとに逆 FFT
@@ -17,6 +18,7 @@
 // groupshared に 1 行 (最大 1024 = 16KB)。作業用の画像は R32G32B32A32_FLOAT (型付き UAV の読み込みは使わない)
 Texture2D<float4> tex0 : register(t0);
 Texture2D<float4> tex1 : register(t1);
+Texture2D<float4> tex2 : register(t2);  // 1.8.0: 画像の形の表 (core の IrisShape。x = 平均の濃さ m, y = 濃さ S)
 RWTexture2D<float4> out0 : register(u0);
 RWTexture2D<float4> out1 : register(u1);
 SamplerState lin_border : register(s0);  // 線形補間、範囲外は 0 (glow.hlsl と同じ)
@@ -26,8 +28,8 @@ cbuffer IrisParams : register(b0) {
     int4 ir_area;      // (段 j の幅, 高さ, 核の届く範囲 [px], 帯の数)
     int4 ir_flags;     // x: 1 = 広い光も書く (out1), 2 = 色収差は平行 (無ければ放射状)
     int4 ir_rect;      // 段 j で光の元が 0 でないかもしれない範囲 (x0, y0, x1, y1)。外は読まずに 0 (書いていないことがある。S16)
-    float4 ir_shape;   // (1 扇の角度, cos(π / 羽根の数), 等面積の倍率, 丸み)
-    float4 ir_phase;   // (1 つ目の角の向き [ラジアン], -, -, -)
+    float4 ir_shape;   // (1 扇の角度, cos(π / 羽根の数), 等面積の倍率 / 画像の形では 1 / いちばん遠い所, 丸み)
+    float4 ir_phase;   // (1 つ目の角の向き / 画像の形では画像の右の向き [ラジアン], -, -, -)
     float4 ir_energy;  // 帯の光の量 (R, G, B)。核の合計をこれに合わせる
     float4 ir_wide;    // 広い光 = 結果 × これ (R, G, B)
     float4 ir_ca;      // 色収差: 平行 = (R のずれ u, v, B のずれ u, v) [uv] / 放射状 = (R の率, B の率, 中心の uv x, y)
@@ -121,6 +123,74 @@ float3 kernel_pixel(int2 d) {
     return s / 16.0;
 }
 
+// ---- 画像の形 (1.8.0。core の iris_shape) ----
+// 表の横 = 角度 (1024 等分 + 端をつなぐ 1 列)、縦 = 中心からの距離 (0〜いちばん遠い所を 511 等分)
+static const float kShapeAngles = 1024.0, kShapeRadii = 512.0;
+
+// 段 j の px → (表の横の uv, 中心からの距離 / いちばん遠い所 × ρ)
+float2 image_polar(float2 q) {
+    float r = length(q);
+    float turn = 0.0;
+    if (r > 0.0) turn = (atan2(q.y, q.x) - ir_phase.x) / 6.28318530717959;
+    turn -= floor(turn);
+    return float2((turn * kShapeAngles + 0.5) / (kShapeAngles + 1.0), r * ir_shape.z);
+}
+
+// 大きさ ρ の形の (m, S)。表の外 (いちばん遠い所より外) は m = 縁の値 / v²、S = 0
+float2 image_shape(float2 p, float inv_rho) {
+    float v = p.y * inv_rho;
+    float2 s = tex2.SampleLevel(lin_border, float2(p.x, (min(v, 1.0) * (kShapeRadii - 1.0) + 0.5) / kShapeRadii), 0).xy;
+    if (v > 1.0) s = float2(s.x / (v * v), 0.0);
+    return s;
+}
+
+// 核の値 (core の iris_image_kernel_at と同じ): Σ帯 密度 × (m(r/ρ0) / ρ0² - m(r/ρ1) / ρ1²)₊ + 平らな形 × S(r/ρ1)
+float3 image_kernel_at(float2 q) {
+    float2 p = image_polar(q);
+    float3 k = float3(0.0, 0.0, 0.0);
+    int nb = ir_area.w;
+    for (int i = 0; i < nb; ++i) {
+        float inv0 = 1.0 / ir_band_a[i].x;
+        float3 inv1 = ir_band_b[i].rgb;  // 1 / ρ1²
+        float inner = image_shape(p, inv0).x * inv0 * inv0;
+        // 外側の大きさは、ふつう 3 つの色で同じ (違うのは色ごとの半径の倍率・色収差のときの最後の段だけ)
+        float2 g = image_shape(p, sqrt(inv1.g));
+        float2 r = g, b = g;
+        if (inv1.r != inv1.g) r = image_shape(p, sqrt(inv1.r));
+        if (inv1.b != inv1.g) b = image_shape(p, sqrt(inv1.b));
+        k += max(float3(inner, inner, inner) - float3(r.x, g.x, b.x) * inv1, float3(0.0, 0.0, 0.0)) * ir_band_d[i].rgb;
+        if (ir_edge.x > 0.5) k += float3(r.y, g.y, b.y) * ir_band_f[i].rgb;
+    }
+    return k;
+}
+
+// 核の画素の値。中心の近くと、輪郭のくっきりの平らな形の縁 (画素の四隅で濃さが違う所) は 4x4 で平均する
+float3 image_kernel_pixel(int2 d) {
+    float2 q = float2(d);
+    bool fine = length(q) < 6.0;
+    if (ir_edge.x > 0.5 && !fine) {
+        float2 p0 = image_polar(q + float2(-0.75, -0.75)), p1 = image_polar(q + float2(0.75, -0.75));
+        float2 p2 = image_polar(q + float2(-0.75, 0.75)), p3 = image_polar(q + float2(0.75, 0.75));
+        int nb = ir_area.w;
+        for (int i = 0; i < nb; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                // 色ごとの大きさが緑と同じなら、緑で見た結果と同じ
+                if (c != 1 && ir_band_b[i][c] == ir_band_b[i].g) continue;
+                float inv = sqrt(ir_band_b[i][c]);
+                float4 s = float4(image_shape(p0, inv).y, image_shape(p1, inv).y, image_shape(p2, inv).y, image_shape(p3, inv).y);
+                float hi = max(max(s.x, s.y), max(s.z, s.w)), lo = min(min(s.x, s.y), min(s.z, s.w));
+                if (hi - lo > 0.05) fine = true;
+            }
+        }
+    }
+    if (!fine) return image_kernel_at(q);
+    float3 s2 = float3(0.0, 0.0, 0.0);
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) s2 += image_kernel_at(q + (float2(b, a) + 0.5) / 4.0 - 0.5);
+    }
+    return s2 / 16.0;
+}
+
 [numthreads(256, 1, 1)]
 void cs_iris_kernel(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID) {
     uint n = (uint)ir_fft.x, bits = (uint)ir_fft.z;
@@ -130,6 +200,23 @@ void cs_iris_kernel(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID) {
         int dx = ((int)x < ir_fft.x / 2) ? (int)x : (int)x - ir_fft.x;
         float3 k = float3(0.0, 0.0, 0.0);
         if (abs(dx) <= ir_area.z && abs(dy) <= ir_area.z) k = kernel_pixel(int2(dx, dy));
+        ir_buf[bit_rev(x, bits)] = float4(k, 0.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    fft_line(gt.x, n, bits, false);
+    for (uint x2 = gt.x; x2 < n; x2 += 256u) out0[uint2(x2, gid.x)] = ir_buf[x2];
+}
+
+// 画像の形の核 (1.8.0)。形の引き方のほかは cs_iris_kernel と同じ
+[numthreads(256, 1, 1)]
+void cs_iris_kernel_image(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID) {
+    uint n = (uint)ir_fft.x, bits = (uint)ir_fft.z;
+    int y = (int)gid.x;
+    int dy = (y < ir_fft.y / 2) ? y : y - ir_fft.y;
+    for (uint x = gt.x; x < n; x += 256u) {
+        int dx = ((int)x < ir_fft.x / 2) ? (int)x : (int)x - ir_fft.x;
+        float3 k = float3(0.0, 0.0, 0.0);
+        if (abs(dx) <= ir_area.z && abs(dy) <= ir_area.z) k = image_kernel_pixel(int2(dx, dy));
         ir_buf[bit_rev(x, bits)] = float4(k, 0.0);
     }
     GroupMemoryBarrierWithGroupSync();

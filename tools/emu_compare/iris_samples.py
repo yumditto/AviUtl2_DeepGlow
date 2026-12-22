@@ -2,6 +2,7 @@
 
 使い方: LUMINA_NEW=... python3 iris_samples.py 出力.png
        LUMINA_NEW=... IRIS_SET=edge python3 iris_samples.py 出力.png   (1.5.1 の輪郭のくっきりの見本)
+       LUMINA_NEW=... IRIS_SET=shape python3 iris_samples.py 出力.png  (1.8.0 の画像の形の見本。docs/形の見本 の PNG を使う)
 上から: 指数 (今までの見た目) / 絞り 6 枚 / 絞り 5 枚・回転 18° / 絞り 8 枚・丸み 50% / 絞り 3 枚 / 絞り 6 枚 + 色収差 (平行)。
 左は光の点 (ボケのように形が見える)、右は文字のような線 (形はやわらかく出る)。
 """
@@ -63,6 +64,30 @@ EDGE_ROWS = [
 if os.environ.get('IRIS_SET') == 'edge':
     ROWS = EDGE_ROWS
 
+# 1.8.0: 画像の形 (docs/形の見本 の PNG を使う)
+SHAPE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'docs', '形の見本')
+def _shape(name, **kw):
+    s = {'グロー::種類': 2, '絞り::形': 1, '絞り::形の画像': name + '.png'}
+    s.update({'絞り::' + k: v for k, v in kw.items()})
+    return s
+SHAPE_ROWS = [
+    ('多角形 (今まで)', {'グロー::種類': 2}),
+    ('ハート', _shape('ハート')),
+    ('ハート・くっきり 60%', _shape('ハート', 輪郭のくっきり=60.0)),
+    ('星・くっきり 60%', _shape('星', 輪郭のくっきり=60.0)),
+    ('輪・くっきり 60%', _shape('輪', 輪郭のくっきり=60.0)),
+    ('月・くっきり 60%', _shape('月', 輪郭のくっきり=60.0)),
+    ('雪・くっきり 100%', _shape('雪', 輪郭のくっきり=100.0)),
+]
+if os.environ.get('IRIS_SET') == 'shape':
+    ROWS = SHAPE_ROWS
+
+
+def load_shape(name):
+    im = np.asarray(Image.open(os.path.join(SHAPE_DIR, name)).convert('RGBA'), np.float32) / 255.0
+    im = np.concatenate([im[..., :3] * im[..., 3:], im[..., 3:]], -1)
+    return im.astype(np.float16)
+
 
 def to8(img):
     return (np.clip(img[..., :3], 0, 1) * 255 + 0.5).astype(np.uint8)
@@ -71,8 +96,13 @@ def to8(img):
 def main(out):
     e = Emu(NEW)
     e.init()
+    e.host_layers = {}
+    e.map_content = lambda role, w, h: load_shape(role[len('res:image:'):])
+    if ROWS is SHAPE_ROWS:
+        for f in sorted(os.listdir(SHAPE_DIR)):
+            e.image_sizes[f] = Image.open(os.path.join(SHAPE_DIR, f)).size
     base = {'半径': 110.0, '露出': EXPOSURE, '減衰': 2.0}
-    label_w = 170
+    label_w = 200
     sheet = Image.new('RGB', (label_w + 2 * W + 10, len(ROWS) * (H + 8)), (24, 24, 24))
     d = ImageDraw.Draw(sheet)
     font = ImageFont.truetype(FONT, 18)

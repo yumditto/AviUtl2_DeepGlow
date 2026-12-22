@@ -46,6 +46,7 @@ double iris_circumradius(int blades, double roundness) {
 
 double iris_reach(const IrisSettings& s) {
     // いちばん外側の絞り ρ = √2 × 半径 (等面積の円の半径)。いちばん遠いのは形の角 (× 外接円の半径)
+    if (s.image_reach > 0.0) return std::sqrt(2.0) * std::min(s.image_reach, kIrisShapeMaxReach);
     return std::sqrt(2.0) * iris_circumradius(s.blades, s.roundness);
 }
 
@@ -59,10 +60,11 @@ IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const Qua
     p.roundness = static_cast<float>(clamp_roundness(s.roundness));
     p.sector = static_cast<float>(2.0 * kPi / p.blades);
     p.apothem = static_cast<float>(std::cos(kPi / p.blades));
-    double phase = std::fmod(-0.5 * kPi + finite_or(s.rotation_deg, 0.0) * kPi / 180.0, 2.0 * kPi);
+    p.image = s.image_reach > 0.0;
+    double phase = std::fmod((p.image ? 0.0 : -0.5 * kPi) + finite_or(s.rotation_deg, 0.0) * kPi / 180.0, 2.0 * kPi);
     if (phase < 0.0) phase += 2.0 * kPi;
     p.phase = static_cast<float>(phase);
-    const double rc = iris_circumradius(p.blades, p.roundness);
+    const double rc = p.image ? std::min(s.image_reach, kIrisShapeMaxReach) : iris_circumradius(p.blades, p.roundness);
     p.shape_scale = static_cast<float>(1.0 / rc);
 
     // 色ごとの段数と、最後の段の帯の終わり (段の位置 s)
@@ -190,6 +192,21 @@ std::array<double, 3> iris_kernel_pixel(const IrisPlan& p, int dx, int dy) {
             const auto v = iris_kernel_at(p, dx + (b + 0.5) / 4.0 - 0.5, dy + (a + 0.5) / 4.0 - 0.5);
             for (std::size_t c = 0; c < 3; ++c) k[c] += v[c] / 16.0;
         }
+    return k;
+}
+
+std::array<double, 3> iris_image_kernel_at(const IrisPlan& p, const IrisShape& shape, double x, double y) {
+    const double r = std::hypot(x, y) * p.shape_scale;  // ÷ ρ で表の位置 (いちばん遠い所 = 1)
+    const double turn = r > 0.0 ? (std::atan2(y, x) - p.phase) / (2.0 * kPi) : 0.0;
+    std::array<double, 3> k{0.0, 0.0, 0.0};
+    for (const auto& b : p.bands) {
+        const double in = iris_shape_at(shape, turn, r / b.rho0).mean / (static_cast<double>(b.rho0) * b.rho0);
+        for (std::size_t c = 0; c < 3; ++c) {
+            const double inv = b.inv_rho1_sq[c];
+            const auto out = iris_shape_at(shape, turn, r * std::sqrt(inv));
+            k[c] += std::max(in - out.mean * inv, 0.0) * b.density[c] + out.value * b.flat[c];
+        }
+    }
     return k;
 }
 

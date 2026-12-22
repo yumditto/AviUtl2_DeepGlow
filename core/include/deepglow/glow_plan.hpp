@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "deepglow/color.hpp"
+#include "deepglow/iris_shape.hpp"
 #include "deepglow/plan.hpp"
 
 namespace deepglow {
@@ -111,6 +112,9 @@ struct IrisSettings {
     double roundness = 0.0;     // 丸み 0〜1 (1 = 円)
     double rotation_deg = 0.0;  // 回転 (度。1 つ目の角は真上、正で時計回り)
     double edge = 0.0;          // 輪郭のくっきり 0〜1 (1.5.1)。帯ごとに、光の量のこの割合を帯の外側の大きさの平らな形 (縁がくっきり) にする
+    // 画像の形 (1.8.0): 0 より大きければ、形は多角形ではなく画像の表 (IrisShape)。値は IrisShape::reach。
+    // 羽根の数は使わず、丸みは表を作るときに入れてある。回転は画像の向きを 0 として時計回り
+    double image_reach = 0.0;
 };
 
 struct GlowSettings {
@@ -212,6 +216,8 @@ struct IrisPlan {
     float apothem = 1.0f;        // cos(π / 羽根の数)
     float phase = 0.0f;          // 1 つ目の角の向き (ラジアン。y は下向き)
     float shape_scale = 1.0f;    // 1 / (面積 π にする外接円の半径)
+    // 画像の形 (1.8.0): 形は表 (IrisShape)。phase = 画像の右の向き、shape_scale = 1 / いちばん遠い所
+    bool image = false;
 };
 
 struct GlowPlan {
@@ -256,6 +262,8 @@ IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const Qua
 double iris_norm(const IrisPlan& p, double x, double y);       // 絞りの形の物差しで測った距離 (段 j の px)
 std::array<double, 3> iris_kernel_at(const IrisPlan& p, double x, double y);   // 核の値 (1 点)
 std::array<double, 3> iris_kernel_pixel(const IrisPlan& p, int dx, int dy);    // 核の画素の値 (シェーダと同じ平均)
+// 画像の形 (p.image) の核の値 (1 点)。シェーダの image_kernel_at と同じ
+std::array<double, 3> iris_image_kernel_at(const IrisPlan& p, const IrisShape& shape, double x, double y);
 std::array<float, 3> iris_wide_scale(const IrisPlan& p, int wide_level);       // 段 wide_level 以上の光の割合
 
 }  // namespace deepglow

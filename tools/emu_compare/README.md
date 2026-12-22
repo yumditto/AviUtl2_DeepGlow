@@ -108,6 +108,19 @@ python3 -I tools/emu_compare/user_preset_check.py   # 保存 → 適用で値が
 - ファイルは `LuminousGlow.auf2`。比べるときのログの頭 (`[LuminousGlow]`) と、情報の文字列の名前の違いは compare.py の norm_log で問わない
 - 1.6.1 と比べるときの `LUMINA_NEW_ITEMS` は `筋::色の種類`
 
+## 画像の形の絞り (iris_shape_check.py、1.8.0)
+
+```sh
+python3 -I tools/emu_compare/iris_shape_check.py                                # 19 項目
+IRIS_SET=shape python3 -I tools/emu_compare/iris_samples.py docs/S23_見本.png    # 見本 (docs/形の見本 の PNG を使う)
+```
+
+- 形 (ハートなど) を式で決めて画像にし、偽の本体に渡す。FFT の結果を、形を大きさ ρ0〜ρ1 で少しずつ足す別の求め方と比べる (プラグインの表は使わない)
+- 偽の D3D に足したもの: 本体の画像を CPU に読む Map (`e.map_content(role, w, h)` が中身を返す。読んだ記録は `e.map_reads`)、
+  画像への UpdateSubresource、GetFileAttributesExW、画像の大きさの指定 (`e.image_sizes`)、R16G16_UNORM
+- 偽の msvcrt に tan を足した。1.7.0 までは無くて引数がそのまま返り、絞りの多角形の倍率がずれていた (前の版との比較は両方同じにずれるので結果は変わらない。S19・S20 の見本は描き直した)
+- 1.7.0 と比べるときの `LUMINA_NEW_ITEMS` は `絞り::形,絞り::形の画像`
+
 ## 限界
 
 - sweep.py・buttons.py はシェーダそのものは動かさない (シェーダの文が同じことは別に確かめる)。シェーダを変えた版どうしは pixels.py で比べる

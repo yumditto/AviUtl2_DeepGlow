@@ -20,7 +20,7 @@ B_T, B_S, B_U, B_B = 0, 16, 32, 48  # glslang の --stb/--ssb/--sib/--sub の移
 ENTRIES = ['cs_prefilter', 'cs_down', 'cs_warp', 'cs_upcombine', 'cs_shine', 'cs_composite']
 FMT = vk.VK_FORMAT_R16G16B16A16_SFLOAT
 # DXGI の形式 → Vulkan (1.5.0 の FFT は R32G32B32A32_FLOAT)
-FMTS = {10: vk.VK_FORMAT_R16G16B16A16_SFLOAT, 2: vk.VK_FORMAT_R32G32B32A32_SFLOAT}
+FMTS = {35: vk.VK_FORMAT_R16G16_UNORM, 10: vk.VK_FORMAT_R16G16B16A16_SFLOAT, 2: vk.VK_FORMAT_R32G32B32A32_SFLOAT}
 CACHE = os.path.join(tempfile.gettempdir(), 'lumina_replay_spv')
 
 
@@ -259,6 +259,9 @@ def replay(emu, content=None, read=None, upto=None):
             fmt = FMTS.get(o['desc'][4], FMT) if o.get('desc') else FMT
             images[h] = v.image(o['w'], o['h'], fmt)
             role = o.get('role')
+            if o.get('data') is not None and not role:  # UpdateSubresource で入れた画像 (1.8.0 の形の表)
+                uploads.append((images[h], np.frombuffer(o['data'], np.uint16)))
+                return images[h]
             if role and (role == 'src' or role.startswith('res:')):
                 uploads.append((images[h], content(role, o['w'], o['h'])))
             else:

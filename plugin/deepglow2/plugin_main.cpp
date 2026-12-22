@@ -38,11 +38,16 @@
 #include "deepglow/user_preset.hpp"
 #include "gpu/pipeline.hpp"
 #include "log.hpp"
+#include "iris_image.hpp"
 #include "user_files.hpp"
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.7.0"
+#ifdef DEEPGLOW_HIDE_TEST
+#define DG_VERSION L"1.8.0 (確認用)"
+#else
+#define DG_VERSION L"1.8.0"
+#endif
 #define DG_LOG L"[LuminousGlow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -51,6 +56,13 @@ using namespace deepglow::win;
 #else
 #define DG_BUTTON(x) x,
 #define DG_PRESET(x) x,
+#endif
+// 確認用の版 (1.8.0): 1 つの項目に非表示の条件を 2 つ付けたもの。0.4.0 が本体の起動時に落ちたとき (S5) の原因かもしれない
+// ので、通常版では使わず、実機で起動できると分かってから入れる (docs/S23_実機確認.md)
+#ifdef DEEPGLOW_HIDE_TEST
+#define DG_HIDE2(x) x,
+#else
+#define DG_HIDE2(x)
 #endif
 
 namespace {
@@ -114,6 +126,10 @@ auto exposure = FILTER_ITEM_TRACK(L"露出", 0.0, -10.0, 10.0, 0.01);
 auto reveal_amount = FILTER_ITEM_TRACK(L"グロー::出現", 100.0, 0.0, 100.0, 0.1);
 auto falloff = FILTER_ITEM_TRACK(L"減衰", 2.0, 0.5, 4.0, 0.01);
 // 絞り (1.5.0): 種類が「絞り」のときだけ出す
+// 1.8.0: 形を画像から作る (ハート・星など)。既定は今までと同じ多角形
+FILTER_ITEM_SELECT::ITEM iris_shape_list[] = {{L"多角形", 0}, {L"画像", 1}, {nullptr, 0}};
+auto iris_shape = FILTER_ITEM_SELECT(L"絞り::形", 0, iris_shape_list);
+auto iris_file = FILTER_ITEM_FILE(L"絞り::形の画像", L"", kImageFilter);
 auto iris_blades = FILTER_ITEM_TRACK(L"絞り::羽根の数", 6.0, 3.0, 16.0, 1.0);
 auto iris_round = FILTER_ITEM_TRACK(L"絞り::丸み", 0.0, 0.0, 100.0, 0.1);
 auto iris_rotation = FILTER_ITEM_TRACK(L"絞り::回転", 0.0, -360.0, 360.0, 0.01);
@@ -127,6 +143,12 @@ auto hide_77 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"グロー::種�
 auto hide_78 = FILTER_ITEM_HIDE_RULE(L"絞り::丸み", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_79 = FILTER_ITEM_HIDE_RULE(L"絞り::回転", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_80 = FILTER_ITEM_HIDE_RULE(L"絞り::輪郭のくっきり", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_83 = FILTER_ITEM_HIDE_RULE(L"絞り::形", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_84 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"グロー::種類", Op::NOT_EQUAL, 2);
+#ifdef DEEPGLOW_HIDE_TEST
+auto hide_85 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"絞り::形", Op::NOT_EQUAL, 1);
+auto hide_86 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"絞り::形", Op::EQUAL, 1);
+#endif
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_glow = FILTER_ITEM_BUTTON(L"グロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"グロー"); });
 #endif
@@ -201,6 +223,9 @@ auto hide_20 = FILTER_ITEM_HIDE_RULE(L"筋::しきい値", L"筋::有効", Op::E
 auto hide_21 = FILTER_ITEM_HIDE_RULE(L"筋::瞬き", L"筋::有効", Op::EQUAL, 0);
 auto hide_22 = FILTER_ITEM_HIDE_RULE(L"筋::瞬きの速さ", L"筋::有効", Op::EQUAL, 0);
 auto hide_82 = FILTER_ITEM_HIDE_RULE(L"筋::色の種類", L"筋::有効", Op::EQUAL, 0);
+#ifdef DEEPGLOW_HIDE_TEST
+auto hide_87 = FILTER_ITEM_HIDE_RULE(L"筋::色", L"筋::色の種類", Op::EQUAL, 1);
+#endif
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_streak = FILTER_ITEM_BUTTON(L"アナモルフィック::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { reset_group(e, o, ef, L"アナモルフィック"); });
 #endif
@@ -400,8 +425,8 @@ void* items[] = {
     DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_PRESET(&preset_file) DG_BUTTON(&preset_apply)
     DG_BUTTON(&preset_save) DG_PRESET(&hide_81)
     &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
-    &iris_blades, &iris_round, &iris_rotation, &iris_edge, &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, &hide_80,
-    DG_BUTTON(&reset_glow)
+    &iris_shape, &iris_file, &iris_blades, &iris_round, &iris_rotation, &iris_edge, &blend_mode, &hide_1, &hide_77,
+    &hide_78, &hide_79, &hide_80, &hide_83, &hide_84, DG_HIDE2(&hide_85) DG_HIDE2(&hide_86) DG_BUTTON(&reset_glow)
     &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref,
     &mask_layer, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input)
     &group_style, &aspect, &angle, &ca_mode, &ca_strength, &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8,
@@ -414,7 +439,7 @@ void* items[] = {
     &group_twinkle, &twinkle_cell, &twinkle_seed, DG_BUTTON(&reset_twinkle)
     &group_streak, &streak_on, &streak_strength, &streak_length, &streak_thickness, &streak_angle, &streak_color_mode, &streak_color,
     &streak_threshold, &streak_twinkle, &streak_twinkle_speed, &hide_15, &hide_16, &hide_17, &hide_18, &hide_19,
-    &hide_20, &hide_21, &hide_22, &hide_82, DG_BUTTON(&reset_streak)
+    &hide_20, &hide_21, &hide_22, &hide_82, DG_HIDE2(&hide_87) DG_BUTTON(&reset_streak)
     &group_dirt, &dirt_mode, &dirt_file, &dirt_strength, &dirt_scale, &dirt_seed, &dirt_twinkle,
     &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59, &hide_60, &hide_61, DG_BUTTON(&reset_dirt)
     &group_rays, &rays_on, &rays_count, &rays_strength, &rays_length, &rays_thickness, &rays_falloff, &rays_angle,
@@ -446,6 +471,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
 
 std::mutex g_mutex;
 std::unordered_map<std::int64_t, std::wstring> g_last_diag;  // エフェクトごとの前回の診断内容
+deepglow::win::IrisImageCache g_iris_images;                  // 画像の形の絞り (1.8.0)
 std::set<std::wstring> g_logged_errors;                       // 同じエラーは 1 回だけ出す
 
 void log_error_once(const std::wstring& message) {
@@ -871,6 +897,19 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     settings.iris.roundness = iris_round.value / 100.0;
     settings.iris.rotation_deg = iris_rotation.value;
     settings.iris.edge = iris_edge.value / 100.0;
+    // 画像の形 (1.8.0)。使えなければ多角形で描く
+    deepglow::win::IrisImage iris_image;
+    if (settings.mode == deepglow::GlowMode::Iris && iris_shape.value == 1) {
+        const std::wstring path = iris_file.value ? iris_file.value : L"";
+        std::wstring note;
+        const auto fetch = [&](const std::wstring& p, std::wstring& why) {
+            deepglow::Size size;
+            return fetch_resource(video, L"resource:deepglow2_iris", L"image:" + p, size, why);
+        };
+        if (!path.empty()) iris_image = g_iris_images.get(path, settings.iris.roundness, fetch, note);
+        if (iris_image.shape) settings.iris.image_reach = iris_image.shape->reach;
+        if (!note.empty()) log_error_once(L"絞りの形の画像: " + note);
+    }
     settings.aspect = aspect.value;
     settings.angle_deg = angle.value;
     settings.quality = static_cast<deepglow::Quality>(std::clamp(blur_quality.value, 0, 2));
@@ -930,6 +969,8 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     Pipeline& gpu = pipeline();
     GlowPassParams gp;
     gp.plan = plan;
+    gp.iris_shape = iris_image.shape.get();
+    gp.iris_shape_id = iris_image.id;
     // 作業用テクスチャの持ち主 = 描くオブジェクト・このエフェクト・個別オブジェクトの番号 (S17)
     gp.owner = deepglow::pool_owner_key(video->object->id, video->object->effect_id, video->object->index);
     gp.cs = cs;

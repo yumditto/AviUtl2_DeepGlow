@@ -8,6 +8,7 @@
 // どちらも本体の状態を StateGuard で退避・復元する。作業用テクスチャは TexturePool で使い回す
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,9 @@ struct GlowPassParams {
     std::array<ShinePass, kShinePasses> shine_passes{};
     int shine_div = 2;            // キャンバスの 1/2 (品質「低」は 1/4) で計算する
     GpuPositionMask pmask;        // 位置マスク (on_source のときだけここで使う)
+    // 画像の形の絞り (1.8.0)。plan.iris.image のとき使う。id が同じなら中身も同じ (GPU へ送り直さない)
+    const IrisShape* iris_shape = nullptr;
+    std::uint64_t iris_shape_id = 0;
     bool measure = false;         // GPU 時間を測るか
     std::uint64_t owner = 0;      // 作業用テクスチャの持ち主 (deepglow::pool_owner_key。S17)
 };
@@ -134,6 +138,11 @@ public:
     // 診断: 本体の画像の 1 画素を CPU に読む (R16G16B16A16_FLOAT のときだけ。GPU を待つので診断のときだけ使う)
     bool read_pixel(ID3D11Texture2D* src, int x, int y, float rgba[4], std::wstring& error);
 
+    // 絞りの形 (1.8.0): 本体の画像を CPU に読む。use(幅, 高さ, 行を rgba で読む関数) を 1 回呼ぶ。
+    // GPU を待つので、画像が変わったときだけ使う
+    using RowReader = std::function<void(int y, float* rgba)>;
+    bool read_image(ID3D11Texture2D* src, const std::function<void(int, int, const RowReader&)>& use, std::wstring& error);
+
     // 持っている D3D のオブジェクトをすべて手放す (プラグインの終了時)
     void release() { *this = Pipeline{}; }
 
@@ -151,6 +160,8 @@ private:
     // wide_out があれば、段 wide_at 以上の光の割合を掛けた「広い光」も作る
     bool ensure_iris(std::wstring& error);
     // rect = 段 j で光の元が 0 でないかもしれない範囲 (S16。外は読まない)
+    // 画像の形 (1.8.0): 核のシェーダと、形の表 (GPU の画像) を用意する。使えなければ false
+    bool ensure_iris_shape(ID3D11DeviceContext* ctx, const IrisShape* shape, std::uint64_t id, std::wstring& error);
     PoolTexture* run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisPlan& ip, PoolTexture* src,
                           const PixelRect& rect, const LayerRun& run, PoolTexture** wide_out, int wide_at, std::wstring& error);
     bool make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what, std::wstring& error);
@@ -164,6 +175,17 @@ private:
         cs_iris_shift_;
     ComPtr<ID3D11Buffer> cb_iris_;
     bool iris_failed_ = false;
+    // 画像の形 (1.8.0)
+    ComPtr<ID3D11ComputeShader> cs_iris_kernel_image_;
+    bool iris_image_failed_ = false;
+    struct ShapeTexture {
+        std::uint64_t id = 0, used = 0;
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    std::vector<ShapeTexture> shape_textures_;  // 最近使ったもの (最大 kShapeTextures)
+    std::uint64_t shape_clock_ = 0;
+    ID3D11ShaderResourceView* shape_srv_ = nullptr;  // この回に使うもの
     std::wstring notice_;
     ComPtr<ID3D11SamplerState> lin_border_, point_border_;
     ComPtr<ID3D11Texture2D> staging_;  // read_pixel 用 (1x1)

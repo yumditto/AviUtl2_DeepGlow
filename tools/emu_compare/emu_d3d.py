@@ -1,6 +1,6 @@
 # AviUtl2 フィルタプラグイン (.auf2, MinGW x64) を unicorn で動かし、偽の D3D11 で
 # 「どのシェーダを・どの画像に・どの定数で実行したか」を記録する。
-import struct, sys, json, math
+import struct, sys, json, math, zlib
 import pefile
 from unicorn import *
 from unicorn.x86_const import *
@@ -169,6 +169,7 @@ class Emu:
             if c == 0: return a + len(s)
             return 0 if i < 0 else a + i
         def hypot(): e.fret(math.hypot(e.farg(0), e.farg(1)))
+        def tan(): e.fret(math.tan(e.farg(0)))  # 1.8.0 で足した (無いあいだは引数がそのまま返り、絞りの多角形の大きさがずれていた)
         def log10(): e.fret(math.log10(e.farg(0)) if e.farg(0) > 0 else -math.inf)
         def atoi():
             try: return int(e.cstr(e.arg(0)).strip() or b'0')
@@ -225,6 +226,7 @@ class Emu:
             return 0
         # 1.6.0 自作プリセット: ファイルは e.vfs (path → bytes) に置く。フォルダは e.vdirs
         e.vfs = {}; e.vdirs = set(); e.vfiles_open = {}
+        e.map_content = None; e.map_reads = []; e.image_sizes = {}  # 1.8.0: 本体の画像を CPU に読むときの中身
         e.docs = 'C:\\Users\\emu\\Documents'
         INVALID = 0xffffffffffffffff
         def known_folder():
@@ -238,6 +240,11 @@ class Emu:
             if pth in e.vdirs or pth == e.docs: return 0x10
             if pth in e.vfs: return 0x80
             return 0xffffffff
+        def file_attr_ex():  # 中身の長さと、中身から作った日時
+            pth = e.wstr(e.arg(0))
+            if pth not in e.vfs: return 0
+            d = e.vfs[pth]
+            e.mu.mem_write(e.arg(2), struct.pack('<9I', 0x80, 0, 0, 0, 0, zlib.crc32(bytes(d)), 1, 0, len(d))); return 1
         def create_file():
             pth, disp = e.wstr(e.arg(0)), e.arg(4) & 0xffffffff
             if disp == 1:  # CREATE_NEW
@@ -297,12 +304,12 @@ class Emu:
             'SetTimer': set_timer, 'KillTimer': kill_timer, 'GetSaveFileNameW': save_dialog, 'CommDlgExtendedError': lambda: 0,
             'GetActiveWindow': lambda: 0x4242, 'IsWindow': lambda: 1,
             'SHGetKnownFolderPath': known_folder, 'CoTaskMemFree': lambda: 0, 'CreateDirectoryW': create_dir,
-            'GetFileAttributesW': file_attr, 'CreateFileW': create_file, 'GetFileSizeEx': file_size, 'ReadFile': read_file,
+            'GetFileAttributesW': file_attr, 'GetFileAttributesExW': file_attr_ex, 'CreateFileW': create_file, 'GetFileSizeEx': file_size, 'ReadFile': read_file,
             'WriteFile': write_file, 'DeleteFileW': delete_file, 'GetLocalTime': local_time,
             'malloc': malloc_track, 'calloc': calloc, 'realloc': realloc, 'free': None, '_strdup': None,
             'memcpy': memcpy, 'memmove': memcpy, 'memset': memset, 'memcmp': memcmp, 'memchr': memchr,
             'strlen': strlen, 'wcslen': wcslen, 'strcmp': strcmp, 'strncmp': strncmp, 'wcscmp': wcscmp, 'strchr': strchr,
-            '_hypot': hypot, 'log10': log10, 'atoi': atoi, 'strtoul': strtoul, 'isalpha': isalpha, 'isspace': isspace,
+            '_hypot': hypot, 'tan': tan, 'log10': log10, 'atoi': atoi, 'strtoul': strtoul, 'isalpha': isalpha, 'isspace': isspace,
             '_errno': lambda: e.errno, '__iob_func': lambda: e.iob, 'localeconv': lambda: e.lconv,
             '___lc_codepage_func': lambda: 65001, '___mb_cur_max_func': lambda: 4,
             'abort': stop, 'exit': stop, '_amsg_exit': stop,
@@ -392,6 +399,7 @@ class Emu:
             if idx == 48:  # UpdateSubresource(res, sub, box, data, rowpitch, depthpitch)
                 res = e.arg(1); data = e.arg(4)
                 size = e.objs[res].get('size', 0)
+                if 'h' in e.objs[res]: size = e.ri32_(e.arg(5)) * e.objs[res]['h']  # 画像 (1.8.0 の形の表)
                 e.objs[res]['data'] = bytes(e.mu.mem_read(data, size)); return 0
             if idx == 67:  # CSSetShaderResources(start, n, ptrs)
                 s, n, p = e.arg(1), e.arg(2), e.arg(3)
@@ -404,6 +412,11 @@ class Emu:
             if idx == 69: st['cs'] = e.arg(1); return 0
             if idx == 14:  # Map(res, sub, type, flags, out)
                 res = e.arg(1); size = e.objs[res].get('size', 0x10000)
+                if e.map_content and e.objs[res].get('from', '').startswith('res:'):
+                    # 本体の画像を CPU に読む (1.8.0)。中身は map_content(role, w, h) → (h, w, 4) の float16
+                    o2 = e.objs[res]; data = e.map_content(o2['from'], o2['w'], o2['h']).astype('<f2').tobytes()
+                    buf = e.alloc(len(data)); e.mu.mem_write(buf, data); e.map_reads.append(o2['from'])
+                    out = e.arg(5); e.w64(out, buf); e.w32(out + 8, o2['w'] * 8); e.w32(out + 12, len(data)); return 0
                 buf = e.objs[res].setdefault('map', e.alloc(max(size, 16)))
                 out = e.arg(5)
                 e.w64(out, buf); e.w32(out + 8, size); e.w32(out + 12, size); return 0
@@ -414,12 +427,13 @@ class Emu:
             if idx in (46, 47):  # CopySubresourceRegion / CopyResource
                 dst = e.arg(1); src = e.arg(3) if idx == 47 and False else (e.arg(2) if idx == 47 else e.arg(6))
                 if idx == 46:
-                    box = e.arg(7)
+                    box = e.arg(8)
                     bx = list(struct.unpack('<6I', e.mu.mem_read(box, 24))) if box else None
-                    ev = {'op': 'copyregion', 'dstxy': [e.arg(3), e.arg(4)], 'box': bx}
+                    ev = {'op': 'copyregion', 'dstxy': [e.ri32_(e.arg(3)), e.ri32_(e.arg(4))], 'box': bx}
                 else:
                     ev = {'op': 'copy'}
                 ev['dst'] = e.tex_label(dst); ev['src'] = e.tex_label(src)
+                e.objs[dst]['from'] = e.objs[src].get('role') or ''
                 e.events.append(ev)
                 if getattr(e, 'tracing', False): e.trace.append(dict(ev, dst=dst, src=src))
                 e.writer[dst] = 'copy%d' % len(e.events)
@@ -596,7 +610,7 @@ def _copy_res(self):
         w, h = self.host_layers[L]
     elif src.startswith('image:'):
         hsh = sum(ord(c) for c in src)
-        w, h = 200 + hsh % 300, 150 + (hsh * 7) % 200
+        w, h = self.image_sizes.get(src[6:], (200 + hsh % 300, 150 + (hsh * 7) % 200))
     else:
         return 0
     t = self.new_obj('tex', {'desc': [w, h, 1, 1, 10, 1, 0, 0, 0x8, 0, 0], 'w': w, 'h': h, 'role': 'res:' + src})

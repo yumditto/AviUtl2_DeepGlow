@@ -18,6 +18,7 @@ namespace {
 constexpr int kGroup = 8;                // シェーダの numthreads(8, 8, 1)
 constexpr std::uint64_t kTrimAge = 300;  // これだけのフレーム使われない作業用テクスチャは手放す
 constexpr int kSrvCount = 14;            // t0〜t13
+constexpr std::size_t kShapeTextures = 8;  // GPU に置いておく画像の形の数 (1.8.0)
 
 // glow.hlsl の cbuffer GlowParams と同じ並び (16 バイト境界)
 struct GlowConstants {
@@ -465,6 +466,55 @@ bool Pipeline::ensure_iris(std::wstring& error) {
     return true;
 }
 
+bool Pipeline::ensure_iris_shape(ID3D11DeviceContext* ctx, const IrisShape* shape, std::uint64_t id, std::wstring& error) {
+    shape_srv_ = nullptr;
+    if (iris_image_failed_) return error = notice_, false;
+    auto fail = [&](const std::wstring& why) {
+        notice_ = L"画像の形の絞りを用意できないので、指数で描く: " + why;
+        return error = notice_, false;
+    };
+    if (!shape || shape->empty()) return fail(L"形の表が無い");
+    if (!cs_iris_kernel_image_ &&
+        !compile_cs(device_.Get(), shaders::k_iris, "iris.hlsl", "cs_iris_kernel_image", cs_iris_kernel_image_, error)) {
+        iris_image_failed_ = true;
+        return fail(error);
+    }
+    ++shape_clock_;
+    for (auto& t : shape_textures_)
+        if (t.id == id) {
+            t.used = shape_clock_;
+            shape_srv_ = t.srv.Get();
+            return true;
+        }
+    // 丸みを動かすと毎フレーム新しい形になるので、数がそろったら、いちばん長く使っていないものに上書きする
+    ShapeTexture* slot = nullptr;
+    if (shape_textures_.size() >= kShapeTextures) {
+        slot = &*std::min_element(shape_textures_.begin(), shape_textures_.end(),
+                                  [](const ShapeTexture& a, const ShapeTexture& b) { return a.used < b.used; });
+    } else {
+        ShapeTexture t;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kIrisShapeAngles + 1;
+        td.Height = kIrisShapeRadii;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &t.tex);
+        if (FAILED(hr)) return fail(hr_text(L"CreateTexture2D(絞りの形)", hr));
+        hr = device_->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv);
+        if (FAILED(hr)) return fail(hr_text(L"CreateShaderResourceView(絞りの形)", hr));
+        shape_textures_.push_back(std::move(t));
+        slot = &shape_textures_.back();
+    }
+    ctx->UpdateSubresource(slot->tex.Get(), 0, nullptr, shape->table.data(), (kIrisShapeAngles + 1) * 2 * sizeof(std::uint16_t), 0);
+    slot->id = id;
+    slot->used = shape_clock_;
+    shape_srv_ = slot->srv.Get();
+    return true;
+}
+
 PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisPlan& ip, PoolTexture* src,
                                 const PixelRect& rect, const LayerRun& run, PoolTexture** wide_out, int wide_at,
                                 std::wstring& error) {
@@ -527,7 +577,14 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
     if (!a) return nullptr;
     PoolTexture* kf = pool_.acquire(ip.nx, ip.ny, kFftFormat, error);
     if (!kf) return nullptr;
-    go(cs_iris_kernel_.Get(), nullptr, nullptr, a, nullptr, ip.ny, 1);  // 核: 行
+    if (ip.image) {  // 核: 行 (1.8.0: 画像の形は表を t2 に)
+        ctx->CSSetShaderResources(2, 1, &shape_srv_);
+        go(cs_iris_kernel_image_.Get(), nullptr, nullptr, a, nullptr, ip.ny, 1);
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->CSSetShaderResources(2, 1, &none);
+    } else {
+        go(cs_iris_kernel_.Get(), nullptr, nullptr, a, nullptr, ip.ny, 1);
+    }
     go(cs_iris_cols_.Get(), a, nullptr, kf, nullptr, ip.nx, 1);         // 核: 列
     go(cs_iris_source_.Get(), src, nullptr, a, nullptr, ip.ny, 1);      // 画像: 行
     PoolTexture* sf = pool_.acquire(ip.nx, ip.ny, kFftFormat, error);
@@ -725,7 +782,9 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
             if (plan.iris.enabled) {
                 // 絞り (1.5.0): シェーダを作れなければ、指数 (段と重みは同じ) で描く
                 std::wstring iris_error;
-                if (ensure_iris(iris_error)) m.iris = &plan.iris;
+                if (ensure_iris(iris_error) &&
+                    (!plan.iris.image || ensure_iris_shape(ctx.Get(), params.iris_shape, params.iris_shape_id, iris_error)))
+                    m.iris = &plan.iris;
             }
             m.level0_from_canvas = share0;
             m.wide = &wide_;
@@ -1000,6 +1059,60 @@ bool Pipeline::read_pixel(ID3D11Texture2D* src, int x, int y, float rgba[4], std
     std::memcpy(h, m.pData, sizeof(h));
     ctx->Unmap(staging_.Get(), 0);
     for (int i = 0; i < 4; ++i) rgba[i] = half_to_float(h[i]);
+    return true;
+}
+
+bool Pipeline::read_image(ID3D11Texture2D* src, const std::function<void(int, int, const RowReader&)>& use, std::wstring& error) {
+    if (!src) return error = L"null", false;
+    D3D11_TEXTURE2D_DESC sd{};
+    src->GetDesc(&sd);
+    const DXGI_FORMAT format = typed_format(sd.Format);
+    const bool half = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (!half && !bgra && format != DXGI_FORMAT_R8G8B8A8_UNORM) return error = L"読めない画像の形式: " + format_name(sd.Format), false;
+    if (sd.SampleDesc.Count != 1) return error = L"読めない画像 (マルチサンプル)", false;
+    ComPtr<ID3D11Device> device;
+    src->GetDevice(&device);
+    if (!device) return error = L"デバイスを取れない", false;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = sd.Width;
+    td.Height = sd.Height;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = sd.Format;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    HRESULT hr = device->CreateTexture2D(&td, nullptr, &staging);
+    if (FAILED(hr)) return error = hr_text(L"CreateTexture2D(staging)", hr), false;
+    ComPtr<ID3D11DeviceContext> ctx;
+    device->GetImmediateContext(&ctx);
+    ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, src, 0, nullptr);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    hr = ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) return error = hr_text(L"Map(staging)", hr), false;
+    std::vector<float> table;  // 半精度 → float (画素が多いので先に全部の値を作っておく)
+    if (half) {
+        table.resize(65536);
+        for (std::size_t i = 0; i < table.size(); ++i) table[i] = half_to_float(static_cast<std::uint16_t>(i));
+    }
+    const std::size_t w = sd.Width;
+    use(static_cast<int>(sd.Width), static_cast<int>(sd.Height), [&](int y, float* rgba) {
+        const auto* line = static_cast<const std::uint8_t*>(m.pData) + static_cast<std::size_t>(y) * m.RowPitch;
+        if (half) {
+            const auto* p = reinterpret_cast<const std::uint16_t*>(line);
+            for (std::size_t i = 0; i < w * 4; ++i) rgba[i] = table[p[i]];
+            return;
+        }
+        for (std::size_t x = 0; x < w; ++x) {
+            const std::uint8_t* p = line + x * 4;
+            rgba[x * 4 + 0] = static_cast<float>(p[bgra ? 2 : 0]) / 255.0f;
+            rgba[x * 4 + 1] = static_cast<float>(p[1]) / 255.0f;
+            rgba[x * 4 + 2] = static_cast<float>(p[bgra ? 0 : 2]) / 255.0f;
+            rgba[x * 4 + 3] = static_cast<float>(p[3]) / 255.0f;
+        }
+    });
+    ctx->Unmap(staging.Get(), 0);
     return true;
 }
 
