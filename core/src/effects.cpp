@@ -122,4 +122,14 @@ std::array<ShinePass, kShinePasses> shine_passes(double length, double decay) {
     return out;
 }
 
+ShineAxis shine_axis(int canvas, int base_canvas, int div) {
+    ShineAxis a;
+    const int d = std::max(div, 1), base = std::max(base_canvas, 1);
+    a.pitch = static_cast<double>(base) / ((base + d - 1) / d);
+    const double shift = 0.5 * (canvas - base);  // 左 (上) に増えた余白
+    a.origin = shift - std::ceil(shift / a.pitch - 1e-9) * a.pitch;
+    a.size = std::max(static_cast<int>(std::ceil((canvas - a.origin) / a.pitch - 1e-9)), 1);
+    return a;
+}
+
 }  // namespace deepglow

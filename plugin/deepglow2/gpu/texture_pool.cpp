@@ -11,7 +11,8 @@ namespace {
 constexpr std::size_t kIdleFallback = std::size_t{1} << 30;  // 1 GiB
 
 std::size_t texture_bytes(const PoolTexture& t) {
-    return static_cast<std::size_t>(t.width) * static_cast<std::size_t>(t.height) * 8u;
+    const std::size_t pixel = t.format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16u : 8u;  // 絞りの FFT は 1 画素 16 バイト (1.8.2)
+    return static_cast<std::size_t>(t.width) * static_cast<std::size_t>(t.height) * pixel;
 }
 }  // namespace
 

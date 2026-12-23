@@ -179,14 +179,15 @@ def main():
     put(e, path, as_image(coverage(heart), 'alpha'))
     st = dict(base, **{'絞り::形の画像': path, '半径': 60.0})
     n0 = len(e.map_reads)
-    for _ in range(3): frame(e, st, w=200, h=150)
-    frame(e, dict(st, **{'絞り::丸み': 50.0}), w=200, h=150)
+    screen = dict(w=200, h=150, is_filter=True)  # 画面全体なら、形が変わっても絵の大きさは同じ (1.8.2)
+    for _ in range(3): frame(e, st, **screen)
+    frame(e, dict(st, **{'絞り::丸み': 50.0}), **screen)
     one = replay.replay(e)
     report(len(e.map_reads) - n0 == 1, '同じ画像は 1 回だけ読む', len(e.map_reads) - n0)
     copies = [c for c in e.host_calls if c[0] == 'copy']
     report(not copies, '2 回目からは本体に画像を読ませない', copies)
     put(e, path, as_image(coverage(star), 'alpha'))
-    frame(e, dict(st, **{'絞り::丸み': 50.0}), w=200, h=150)
+    frame(e, dict(st, **{'絞り::丸み': 50.0}), **screen)
     report(len(e.map_reads) - n0 == 2 and np.abs(replay.replay(e) - one).max() > 1e-3, '画像が変わったら読み直す')
 
     # 丸み 100% = 円 (多角形の丸み 100% とほぼ同じ)、多角形の画像 = 羽根の数の絞りとほぼ同じ

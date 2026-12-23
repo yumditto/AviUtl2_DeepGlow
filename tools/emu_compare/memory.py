@@ -2,9 +2,11 @@
 
   python3 -I tools/emu_compare/memory.py drag  path/to/LuminousGlow.auf2   # 半径のスライダーを 100 → 900 → 100 と動かす
   python3 -I tools/emu_compare/memory.py multi path/to/LuminousGlow.auf2   # 大きさの違うオブジェクト 3 つを毎フレーム描く
+  python3 -I tools/emu_compare/memory.py blink path/to/LuminousGlow.auf2   # 出現を 100 → 0 → 100 と交互に変える (1.8.2)
 
 1.4.3 まではスライダーを動かすと値ごとのテクスチャが溜まった (drag で 2.3 GB のまま)。
-1.4.4 では、戻すと今の大きさの分だけになり (12 MB)、multi では作り直しが起きない (1.4.0 と同じ 34 枚)
+1.4.4 では、戻すと今の大きさの分だけになり (12 MB)、multi では作り直しが起きない (1.4.0 と同じ 34 枚)。
+blink でも、光らないコマをはさんで作り直しが起きない
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -57,8 +59,12 @@ def main():
             for eid, w, h, r in objs:
                 e.run_frame({'半径': r}, w=w, h=h, effect_id=eid)
             print(f'フレーム {f}: 作業用={live_mb(e):7.1f} MB 作った数={e.created}')
+    elif mode == 'blink':
+        for f in range(8):
+            e.run_frame({'グロー::出現': 0.0 if f % 2 else 100.0}, w=600, h=200)
+            print(f'フレーム {f}: 作業用={live_mb(e):7.1f} MB 作った数={e.created}')
     else:
-        sys.exit('mode は drag / multi')
+        sys.exit('mode は drag / multi / blink')
 
 
 if __name__ == '__main__':

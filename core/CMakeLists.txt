@@ -3,6 +3,7 @@ add_library(deepglow_core STATIC
   src/plan.cpp
   src/half.cpp
   src/glow_plan.cpp
+  src/margin.cpp
   src/mask.cpp
   src/color.cpp
   src/color_space.cpp

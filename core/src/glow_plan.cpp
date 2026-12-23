@@ -153,7 +153,6 @@ namespace {
 
 double finite_or(double v, double fallback) { return std::isfinite(v) ? v : fallback; }
 
-
 struct LayerInput {
     double radius = 0.0;  // 長い方向の半径 (キャンバスの px)
     double kx = 1.0, ky = 1.0;
@@ -221,7 +220,8 @@ std::vector<double> level_weights(const LayerInput& in, double target, double si
     return w;
 }
 
-GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q) {
+// count_canvas = 段数の上限を決めるキャンバス (1.8.1 の余白を付けた大きさ。余白の決め方を変えても段数は同じ。1.8.2)
+GlowLayer build_layer(const LayerInput& in, Size canvas, Size count_canvas, const QualityParams& q) {
     GlowLayer layer;
     if (!(in.radius > 0.0) || canvas.width <= 0 || canvas.height <= 0) return layer;
     Warp& w = layer.warp;
@@ -231,7 +231,7 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
 
     // 作業空間の (揃える前の) 大きさと変換
     Size raw = canvas;
-    Size count_size = canvas;  // 段数を決める大きさ
+    Size count_size = count_canvas;  // 段数を決める大きさ
     if (std::fabs(kx - ky) > 1e-9) {
         const double sx = m / kx, sy = m / ky;  // 作業空間で縮める率 (どちらも 1 以下、片方は 1)
         const double th = finite_or(in.angle_deg, 0.0) * std::numbers::pi / 180.0;
@@ -245,12 +245,16 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
             w.a[i] = static_cast<float>(av[i]);
             w.b[i] = static_cast<float>(bv[i]);
         }
-        const double hx = (std::fabs(a00) * canvas.width + std::fabs(a01) * canvas.height) * 0.5;
-        const double hy = (std::fabs(a10) * canvas.width + std::fabs(a11) * canvas.height) * 0.5;
         // 段数は揃える前の大きさで決め (1.4.0 と同じ)、作業空間は偶数に揃える (キャンバス中心 = 作業空間の中心が画素の境目に来る)
         const auto up = [](double v) { return std::max(1, static_cast<int>(std::ceil(v - 1e-6))); };
-        count_size = {up(2.0 * hx), up(2.0 * hy)};
-        raw = {std::max(2, (count_size.width + 1) / 2 * 2), std::max(2, (count_size.height + 1) / 2 * 2)};
+        const auto rotated = [&](Size z) {
+            const double hx = (std::fabs(a00) * z.width + std::fabs(a01) * z.height) * 0.5;
+            const double hy = (std::fabs(a10) * z.width + std::fabs(a11) * z.height) * 0.5;
+            return Size{up(2.0 * hx), up(2.0 * hy)};
+        };
+        count_size = rotated(count_canvas);
+        const Size work = rotated(canvas);
+        raw = {std::max(2, (work.width + 1) / 2 * 2), std::max(2, (work.height + 1) / 2 * 2)};
         // 作業空間の 1 画素はキャンバスで「B の列ベクトル」の範囲を覆う (短い方は必ず 1px)
         const bool x_major = sx <= sy;
         const double major = x_major ? 1.0 / sx : 1.0 / sy;
@@ -340,41 +344,54 @@ double streak_reach(const LayerInput& in, double strength, const QualityParams& 
     return reach;
 }
 
-}  // namespace
+// 筋の設定 → 層の入力と、なめらかに作る割合 (1.8.1)。長さ 0 なら筋は無し
+struct StreakInput {
+    LayerInput in;
+    double smooth = 0.0;
+};
+StreakInput streak_input(const GlowSettings& s, double radius, const QualityParams& q) {
+    StreakInput st;
+    const bool on = s.streak.enabled && radius > 0.0;
+    st.in.radius = on ? radius * std::clamp(finite_or(s.streak.length, 3.0), 0.0, 20.0) : 0.0;
+    st.in.kx = 1.0;
+    st.in.ky = std::exp2(-1.0 - (kStreakThinStops - 1.0) * (1.0 - std::clamp(finite_or(s.streak.thickness, 0.35), 0.0, 1.0)));
+    st.in.angle_deg = s.streak.angle_deg;
+    st.in.gain = kStreakGain / std::sqrt(st.in.ky);  // 細い筋ほど光が長く薄まるので、太さの平方根で明るさを補う
+    // 段が少ない筋 (半径が小さい・とても細い) は、縁が作業空間の画素の形の階段に見えるので、なめらかに作る (1.8.1)
+    if (st.in.radius > 0.0) st.smooth = streak_smoothness(st.in.radius * st.in.ky * 0.5, q.level_sigma0);
+    return st;
+}
 
-GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
+double ray_length(const GlowSettings& s, double radius) {
+    return s.rays.enabled && radius > 0.0 ? radius * std::clamp(finite_or(s.rays.length, 4.0), 0.0, 20.0) : 0.0;
+}
+
+// 1.8.1 までの余白 (上下左右同じ): 半径・長さ × 2 × 広げる量
+int uniform_margin(const GlowSettings& s, Size src, double radius, const StreakInput& st, const QualityParams& q, double amount) {
+    // 絞り (1.5.0): 形によっては光が 半径 × kTailFactor より遠くまで届くので、その分を足す (他の種類は今までどおり)
+    const double glow_r = s.mode == GlowMode::Iris ? radius * std::max(1.0, iris_reach(s.iris) / kTailFactor) : radius;
+    double streak_r = st.in.radius;
+    if (st.smooth > 0.0) {
+        // 強さを動かしたとき 1px ずつ大きさが変わって毎フレーム作り直しにならないよう、16px 刻みに切り上げる
+        const double want = std::ceil(streak_reach(st.in, std::clamp(finite_or(s.streak.gain, 1.0), 0.0, 1e9), q) / 16.0) * 16.0;
+        streak_r += st.smooth * std::max(want / kTailFactor - st.in.radius, 0.0);
+    }
+    const int glow = glow_margin(std::max({glow_r, streak_r, ray_length(s, radius)}), src, kTailFactor * amount);
+    const int shine = shine_margin(src, s.shine, amount);  // 広げる量を掛けてから切り上げる (1.4.0 と同じ)
+    return clamp_margin(std::max(glow, shine), src);
+}
+
+// 余白を決めたあとの計画。base = 1.8.1 の余白
+GlowPlan build_plan(const GlowSettings& s, Size src, Margin margin, int base, const StreakInput& st) {
     GlowPlan plan;
     plan.quality = quality_params(s.quality);
     plan.kernel = blur_kernel(plan.quality.blur_sigma, plan.quality.taps);
-    const double radius = std::max(finite_or(s.radius, 0.0), 0.0);
-    const bool streak_on = s.streak.enabled && radius > 0.0;
-    const double streak_len = streak_on ? radius * std::clamp(finite_or(s.streak.length, 3.0), 0.0, 20.0) : 0.0;
-    LayerInput st;  // 筋
-    st.radius = streak_len;
-    st.kx = 1.0;
-    st.ky = std::exp2(-1.0 - (kStreakThinStops - 1.0) * (1.0 - std::clamp(finite_or(s.streak.thickness, 0.35), 0.0, 1.0)));
-    st.angle_deg = s.streak.angle_deg;
-    st.gain = kStreakGain / std::sqrt(st.ky);  // 細い筋ほど光が長く薄まるので、太さの平方根で明るさを補う
-    // 段が少ない筋 (半径が小さい・とても細い) は、縁が作業空間の画素の形の階段に見えるので、なめらかに作る (1.8.1)
-    const double smooth = streak_len > 0.0 ? streak_smoothness(streak_len * st.ky * 0.5, plan.quality.level_sigma0) : 0.0;
-    const bool rays_on = s.rays.enabled && radius > 0.0;
-    const double ray_len = rays_on ? radius * std::clamp(finite_or(s.rays.length, 4.0), 0.0, 20.0) : 0.0;
-    if (can_expand && s.expand) {
-        const double amount = std::clamp(finite_or(s.expand_amount, 1.0), 0.0, 1.0);
-        // 絞り (1.5.0): 形によっては光が 半径 × kTailFactor より遠くまで届くので、その分を足す (他の種類は今までどおり)
-        const double glow_r = s.mode == GlowMode::Iris ? radius * std::max(1.0, iris_reach(s.iris) / kTailFactor) : radius;
-        double streak_r = streak_len;
-        if (smooth > 0.0) {
-            // 強さを動かしたとき 1px ずつ大きさが変わって毎フレーム作り直しにならないよう、16px 刻みに切り上げる
-            const double want = std::ceil(streak_reach(st, std::clamp(finite_or(s.streak.gain, 1.0), 0.0, 1e9), plan.quality) / 16.0) * 16.0;
-            streak_r += smooth * std::max(want / kTailFactor - streak_len, 0.0);
-        }
-        const int glow = glow_margin(std::max({glow_r, streak_r, ray_len}), src, kTailFactor * amount);
-        const int shine = shine_margin(src, s.shine, amount);  // 広げる量を掛けてから切り上げる (1.4.0 と同じ)
-        plan.margin = clamp_margin(std::max(glow, shine), src);
-    }
-    plan.canvas = expanded_size(src, plan.margin);
+    plan.margin = margin;
+    plan.canvas = expanded_size(src, margin);
+    plan.base_margin = base;
+    plan.base_canvas = expanded_size(src, base);
     if (plan.canvas.width <= 0 || plan.canvas.height <= 0) return plan;
+    const double radius = std::max(finite_or(s.radius, 0.0), 0.0);
     if (radius <= 0.0) return plan;
 
     LayerInput main;
@@ -391,18 +408,18 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
         main.rgb_radius[2] /= 1.0 + a;
     }
     main.tint = &s.tint;
-    plan.main = build_layer(main, plan.canvas, plan.quality);
+    plan.main = build_layer(main, plan.canvas, plan.base_canvas, plan.quality);
     if (s.mode == GlowMode::Iris && !plan.main.empty()) plan.iris = make_iris_plan(plan.main, s.iris, plan.quality, s.quality);
 
-    if (streak_on && streak_len > 0.0) {
-        plan.streak = build_layer(st, plan.canvas, plan.quality);
-        if (smooth > 0.0) {
-            plan.streak.warp.smooth = static_cast<float>(smooth);
-            plan.streak.kernel_x = smooth_blur_kernel(plan.quality.blur_sigma, plan.quality.taps, smooth);
+    if (st.in.radius > 0.0) {
+        plan.streak = build_layer(st.in, plan.canvas, plan.base_canvas, plan.quality);
+        if (st.smooth > 0.0) {
+            plan.streak.warp.smooth = static_cast<float>(st.smooth);
+            plan.streak.kernel_x = smooth_blur_kernel(plan.quality.blur_sigma, plan.quality.taps, st.smooth);
         }
     }
 
-    if (rays_on && ray_len > 0.0) {
+    if (const double ray_len = ray_length(s, radius); ray_len > 0.0) {
         const int lines = std::clamp(s.rays.count / 2, 1, kMaxRayLines);
         const double short_ratio = std::clamp(finite_or(s.rays.short_ratio, 1.0), 0.0, 1.0);
         LayerInput rl;
@@ -416,7 +433,7 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
             if (is_short && short_ratio <= 0.0) continue;  // 0 なら 1 本おきの線を作らない
             rl.radius = ray_len * (is_short ? short_ratio : 1.0);
             rl.angle_deg = finite_or(s.rays.angle_deg, 0.0) + 180.0 * i / lines;
-            GlowLayer layer = build_layer(rl, plan.canvas, plan.quality);
+            GlowLayer layer = build_layer(rl, plan.canvas, plan.base_canvas, plan.quality);
             if (!layer.empty()) plan.rays.push_back(std::move(layer));
         }
     }
@@ -426,6 +443,38 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     plan.fuse_level0 = plan.main_only && !plan.main.empty() && !plan.main.warp.stretched && plan.main.start_level == 0 &&
                        plan.main.levels() >= kFuseMinLevels && !(plan.iris.enabled && plan.iris.level == 0);
     return plan;
+}
+
+}  // namespace
+
+GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
+    const QualityParams q = quality_params(s.quality);
+    const double radius = std::max(finite_or(s.radius, 0.0), 0.0);
+    const StreakInput st = streak_input(s, radius, q);
+    if (!can_expand || !s.expand) return build_plan(s, src, {}, 0, st);
+    const double amount = std::clamp(finite_or(s.expand_amount, 1.0), 0.0, 1.0);
+    const int base = uniform_margin(s, src, radius, st, q, amount);
+    GlowPlan plan = build_plan(s, src, {base, base}, base, st);
+    // 光が切れて見えないように広げ、届かない向きは狭める (1.8.2)
+    Margin m = fit_margin(plan, s, src, amount < 1.0 ? uniform_margin(s, src, radius, st, q, 1.0) : base, amount);
+    while (!(m == plan.margin)) {
+        GlowPlan fitted = build_plan(s, src, m, base, st);
+        if (!plan.iris.enabled || (fitted.iris.enabled && fitted.iris.level <= plan.iris.level)) return fitted;
+        // 絞りの形を作る FFT の大きさには上限があり、広くすると形が粗くなる (または作れなくなる)。粗くならない所まで、広げる分を減らす
+        const auto less = [&](int v) { return v > base ? base + (v - base) / (2 * kMarginStep) * kMarginStep : v; };
+        const Margin next{less(m.x), less(m.y)};
+        if (next == m) break;
+        m = next;
+    }
+    return plan;
+}
+
+void clear_light(GlowPlan& plan) {
+    plan.main = {};
+    plan.streak = {};
+    plan.rays.clear();
+    plan.iris = {};
+    plan.main_only = plan.fuse_level0 = false;
 }
 
 }  // namespace deepglow

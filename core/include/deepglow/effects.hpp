@@ -38,5 +38,14 @@ struct ShinePass {
     float decay = 0.0f;  // 1 タップごとの重みの減り方
 };
 std::array<ShinePass, kShinePasses> shine_passes(double length, double decay);
+// 光芒を計算する縮めた画像の、1 軸分の画素の並び (1.8.2): 画素 k の中心 = キャンバスの (k + 0.5) × pitch + origin [px]。
+// 余白が 1.8.1 のもの (base_canvas) と違っても、元画像に対する画素の位置は同じにする。
+// (余白は露出などでも変わるので、位置が変わると、強い光芒では余白が変わったコマで絵がわずかに動いて見える)
+struct ShineAxis {
+    int size = 1;         // 画素の数 (キャンバスを覆う)
+    double pitch = 1.0;   // 1 画素の幅 (キャンバスの px)
+    double origin = 0.0;  // 画像の左端 (キャンバスの px)。-pitch より大きく 0 以下
+};
+ShineAxis shine_axis(int canvas, int base_canvas, int div);
 
 }  // namespace deepglow

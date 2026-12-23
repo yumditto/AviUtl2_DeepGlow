@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "deepglow/color.hpp"
+#include "deepglow/color_space.hpp"
 #include "deepglow/iris_shape.hpp"
 #include "deepglow/plan.hpp"
 
@@ -95,6 +96,7 @@ struct RaySettings {
     double falloff = 2.75;    // 減衰 (指数の p)
     double angle_deg = 0.0;   // 1 本目の線の向き
     double short_ratio = 1.0; // 1 本おきの線の長さ (0〜1。0 なら 1 本おきの線を作らない)
+    double gain = 1.0;        // 強さと露出の倍率 (余白を決めるためだけに使う。1.8.2)
 };
 
 // 光芒 (S13): オブジェクトのとき、光芒が切れないよう余白を足す
@@ -126,6 +128,20 @@ struct IrisSettings {
     double image_reach = 0.0;
 };
 
+// 余白の縁の光がこれより明るいと、切れて見えるとみなす (1.8.2。元画像が全面白のときの見積もりで比べる。リニア。sRGB で 3.3 / 255)
+inline constexpr double kCutLight = 1e-3;
+
+// 余白を決めるためだけに使う値 (1.8.2)。光がどれだけ強く、どこから出るか
+struct MarginHints {
+    double cut = kCutLight;        // 縁に残ってよい光 (色空間が sRGB でないときは same_code_light で直した値)
+    double gain = 1.0;             // 丸いグローの強さ (露出と、合成のときのティントで明るくなる分)
+    double dirt = 0.0;             // レンズダートで足す光 (丸いグローの何倍か)
+    double shift_x = 0.0, shift_y = 0.0;  // 色収差 (ずらし・平行) のずれ幅 (px)
+    double shift_radial = 0.0;     // 色収差 (ずらし・放射状): 中心から 1px 離れるごとのずれ
+    double source_out = 0.0;       // 光の元が元画像の外へ出る幅 (輪郭。px)
+    bool source_anywhere = false;  // 光の元が余白にもある (画像ベースグローの置き換え・加算)。余白は 1.8.1 のまま
+};
+
 struct GlowSettings {
     double radius = 100.0;  // 半径 (px)。いちばん外側の段のぼけ幅が半径の 1/2
     double falloff = 2.0;   // 減衰 p (指数のみ。2 = 逆二乗)
@@ -145,6 +161,7 @@ struct GlowSettings {
     TintSettings tint;      // ティント (S5)
     bool view_input = false;  // 表示 = グローの入力 (段 0 を合成で作らない)
     IrisSettings iris;      // 絞り (mode == Iris のとき。1.5.0)
+    MarginHints hints;      // 余白を決めるためだけに使う値 (1.8.2)
 };
 
 // キャンバス → 作業空間の変換と、作業空間を作るときの読み取り方
@@ -238,8 +255,12 @@ struct IrisPlan {
 };
 
 struct GlowPlan {
-    int margin = 0;      // オブジェクトのとき付ける余白 (px)
+    Margin margin;       // オブジェクトのとき付ける余白 (px。fit_margin)
     Size canvas;         // 余白を付けた後の大きさ
+    // 1.8.1 までの余白 (上下左右同じ。base_margin) と、それを付けた大きさ。余白の決め方を変えても絵が変わらないように、
+    // 段数の上限・レンズダートの粒の大きさ・「全体を覆う」画像の大きさ・瞬きの模様の位置は、これを基準にする
+    int base_margin = 0;
+    Size base_canvas;
     QualityParams quality;
     GlowLayer main;      // 丸い (縦横比で楕円の) グロー
     GlowLayer streak;    // アナモルフィックの筋 (無効なら空)
@@ -254,6 +275,26 @@ struct GlowPlan {
 
 // can_expand: オブジェクトなら true (余白を付けられる)。フィルタオブジェクトは false
 GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand);
+// 光をすべて無くす (1.8.2)。光の強さが 0 の間 (出現 0 など)、余白と大きさはそのままで重い処理を省く
+void clear_light(GlowPlan& plan);
+
+// ---- 余白 (1.8.2。margin.cpp) ----
+// 1.8.1 までは「半径 (筋・光条は長さ) × 2」を上下左右に付けていたので、
+//  - 大きくて明るい画像・露出を上げたとき・減衰を弱めたとき・半径の倍率・色収差では、光が画像の端で四角く切れて見えた
+//  - 横に長い筋では、光の届かない上下にも同じだけ余白が付いて重かった
+// 1.8.2 は、元画像が全面白のときの光の強さを段の重みから見積もり、切れて見えるときだけ、見えなくなる所まで広げる。
+// 光が届かない向きは、届く所まで狭める (左右・上下別)
+inline constexpr int kMarginStep = 16;       // 1.8.1 の余白との差の刻み (px)。強さを動かしたとき毎フレーム大きさが変わらないように
+inline constexpr double kMaxGrownArea = 4096.0 * 4096.0;  // 1.8.1 より広くするのはこの面積 (px) まで (GPU のメモリのため)
+// base = 1.8.1 の余白での計画。full = 広げる量 100% のときの 1.8.1 の余白、amount = 広げる量 0〜1
+Margin fit_margin(const GlowPlan& base, const GlowSettings& s, Size src, int full, double amount);
+// 元画像の縁から x px 離れた所の光の強さ (リニア) の見積もり。axis: 0 = 左右, 1 = 上下。dirt = レンズダートを何倍で数えるか
+double light_outside(const GlowPlan& plan, const GlowSettings& s, Size src, int axis, double x, double dirt = 0.0);
+// sRGB で書き出したときの light と、同じ 8bit の値になる光。暗い所の値の付け方が色空間で違うため (light より大きくはしない)
+double same_code_light(const ColorSpace& cs, double light);
+// 合成でかけるティントで、余白の縁のような暗い光が最大で何倍になるか (glow.hlsl の cs_composite と同じ式。1 以上)
+double overlay_boost(const ColorSpace& cs, const Rgb& tint, double strength);
+double colorize_boost(const ColorSpace& cs, const Rgb& tint, double strength);
 
 // 光芒の余白 (S13): 中心から距離 d の光は d / (1 - 長さ) まで伸びるので、元画像の角で一番遠くへ伸びる分
 double shine_reach(Size src, const ShineSettings& s);       // 伸びる距離 (px、切り上げ前)

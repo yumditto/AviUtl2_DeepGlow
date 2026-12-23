@@ -10,6 +10,10 @@ Size expanded_size(Size src, int margin) {
     return {src.width + 2 * m, src.height + 2 * m};
 }
 
+Size expanded_size(Size src, Margin margin) {
+    return {src.width + 2 * std::max(margin.x, 0), src.height + 2 * std::max(margin.y, 0)};
+}
+
 int clamp_margin(int requested, Size src, int max_size) {
     if (requested <= 0 || src.width <= 0 || src.height <= 0) return 0;
     const int longest = std::max(src.width, src.height);

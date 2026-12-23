@@ -1,7 +1,7 @@
 // S2: コアのグロー (すべてコンピュートシェーダ、8x8 スレッド)
 //
-//   cs_prefilter : 本体の画像 → base (余白を付けた大きさに置き直した元画像。本体と同じ sRGB の乗算済みα)
-//                              + 段 0 (リニアに直し、しきい値・彩度の偏り・入力マスクで光る部分を取り出したもの)
+//   cs_prefilter : 本体の画像 → base (元画像の写し。大きさも中身も本体と同じ sRGB の乗算済みα。1.8.2 で余白を付けるのをやめた)
+//                              + 段 0 (余白を付けた大きさ。リニアに直し、しきい値・彩度の偏り・入力マスクで光る部分を取り出したもの)
 //   cs_down      : 段 i → 段 i+1 (1/2 に縮小。品質で 13 タップ / 線形補間 1 回)
 //   cs_warp      : キャンバスの段 0 → 光の層の作業空間 (縦横比・角度で軸ごとに縮めて回した空間。
 //                  1 画素が覆う長さぶん読んで平均。変換なしの層は余白を付けて写すだけ)
@@ -39,7 +39,7 @@ SamplerState point_border : register(s1);  // 補間なし、範囲外は 0 (ダ
 cbuffer GlowParams : register(b0) {
     int2 src_size;  // 読む画像の大きさ
     int2 dst_size;  // 書く画像の大きさ
-    int2 offset;    // cs_prefilter: 書く画像で元画像を置く位置 (= 余白)
+    int2 offset;    // cs_prefilter・cs_composite: キャンバスで元画像を置く位置 (= 余白)
     int flags;      // cs_down: 2 = 13 タップ / cs_upcombine: 1 = 小さい段を足す, 2 = テント, 4 = 色収差 (ずらし),
                     //                                            8 = 色収差は平行 (無ければ放射状)
                     // cs_composite: 1 = グローのみ, 4 = 補間なしで拡大, 8 = 筋を足す,
@@ -71,6 +71,7 @@ cbuffer GlowParams : register(b0) {
     float4 p1;      // cs_warp: (読む間隔 x, y [キャンバス px], なめらかさ 0〜1 (1.8.1), -)
                     // cs_down: (段の中心合わせのずれ o x, y, -, -)
                     // cs_composite: 広い光の段の uv = 段 0 の px × p1.xy + p1.zw
+                    // cs_shine: 1 回目だけ、光芒の画像の左上の位置 x, y [キャンバスの px] (1.8.2)
                     // cs_upcombine: 色収差 (平行のずれ u, v [uv], 放射状の率, -)。どれもこの段の分 (段の位置を掛けたもの)
     // 光の層の変換 (L0 = 丸いグロー or cs_warp の対象の層, L1 = 筋 / cs_prefilter では L1 = 入力マスク、L0 = 画像ベースグローの置き方)
     float4 l0_m;    // cs_warp: B (作業空間 → キャンバス) / cs_composite: A (キャンバス → 作業空間)。(m00, m01, m10, m11)
@@ -99,7 +100,7 @@ cbuffer GlowParams : register(b0) {
     float4 cs_from0, cs_from1, cs_from2;  // 計算の RGB → 入力のリニア RGB (行)
     float4 luma_in;                       // 入力の RGB の輝度の係数 (しきい値・入力マスク)
     float4 luma_w;                        // 計算の RGB の輝度の係数 (トーンマッピング・カラー化)
-    // 瞬き (S11): (強さ, 速さ [回/秒], 細かさ [px], 種), (時刻 [秒], -, -, -)
+    // 瞬き (S11): (強さ, 速さ [回/秒], 細かさ [px], 種), (時刻 [秒], 模様の位置を決めるときに足す x, y [px], -)
     float4 tw_a;
     float4 tw_b;
     // cs_upcombine のガウス (S11): (中心の重み, 1 つ目の組の位置, 重み, 2 つ目の組の位置), (2 つ目の組の重み, 組の数, -, -)
@@ -112,8 +113,9 @@ cbuffer GlowParams : register(b0) {
     float4 ray_c[6];
     float4 ray_s[6];
     // 光芒 (S13)
-    float4 shine_a;      // cs_shine: (中心 x, y [キャンバスの px], 1 タップごとの log の歩み, 1 タップごとの重みの減り方)
-    float4 shine_b;      // cs_shine: (キャンバスの幅, 高さ, 読む画像の uv / キャンバスの px (x, y))
+    float4 shine_a;      // cs_shine: (中心 x, y [光芒の画像の左上からの px], 1 タップごとの log の歩み, 1 タップごとの重みの減り方)
+    float4 shine_b;      // cs_shine: (光芒の画像が覆う幅, 高さ [キャンバスの px], 読む画像の uv / px (x, y))
+                         // cs_composite: (光芒の画像の左上 x, y, 覆う幅, 高さ [キャンバスの px]) (1.8.2)
     float4 shine_c;      // cs_composite: (中心 x, y, ムラ 0〜1, ムラの本数)
     float4 shine_d;      // cs_composite: (ムラの時刻 × 速さ, シード, 光芒の画像の幅, 高さ)
     float4 shine_color;  // cs_composite: 光芒の色 (計算のリニア) × 強さ
@@ -127,7 +129,7 @@ cbuffer GlowParams : register(b0) {
     // cs_prefilter・cs_down は 0 を書き、cs_upcombine・cs_composite (段 0 を作るとき) はその段のぼかしを 0 とする。
     // 外では読んでも 0 しか無い範囲を C++ (core の level_rects) で求めて渡すので、結果は読んだときと同じ。既定は全体
     float4 act;
-    // S16: cs_prefilter はこの範囲 [キャンバスの px] の外を書かない。cs_composite はこの外の元画像 (base) を 0 とする。
+    // S16: cs_prefilter はこの範囲 [キャンバスの px] の外を書かない。
     // 光の元を他の処理 (光芒・光条・筋) が読まず、外が全部 0 のときだけ C++ が狭める。既定は全体
     float4 wr;
 };
@@ -146,6 +148,16 @@ float2 layer_uv(float2 xy, float4 m, float4 c, float4 sz) {
 }
 
 float max3(float3 c) { return max(c.r, max(c.g, c.b)); }
+
+// 作業用の画像 (R16G16B16A16_FLOAT) に入るいちばん大きい値。これを超えると Inf になり、ぼかしで周りに広がる (1.8.2)
+static const float kMaxHalf = 65504.0;
+float3 cap3(float3 c) { return min(c, float3(kMaxHalf, kMaxHalf, kMaxHalf)); }
+// 本体の画像に混ざった NaN は 0、Inf は表せるいちばん大きい値にする (1.8.2)。普通の値はそのまま。
+// 1 画素でも NaN があると、段の足し上げで画面全体の光が消える。NaN かどうかはビットで見る (最適化で消えないように)
+float4 finite4(float4 c) {
+    c = ((asuint(c) & 0x7fffffffu) > 0x7f800000u) ? float4(0.0, 0.0, 0.0, 0.0) : c;
+    return clamp(c, -kMaxHalf, kMaxHalf);
+}
 
 // 位置マスク (S10): キャンバスの画素 xy での光の倍率 (1 - 強さ 〜 1)。core の position_mask_value と同じ式
 float position_mask(float2 xy) {
@@ -225,9 +237,10 @@ float twinkle_node(float2 key, float t, float speed) {
 }
 // 瞬きの倍率: 強さ 0 → 1、強さ 1 → 0〜1.5 (光った瞬間は普段の 1.5 倍)
 float twinkle_gain(float v) { return 1.0 - tw_a.x + tw_a.x * 1.5 * v; }
-// 位置 (キャンバスの px) ごとの瞬き。細かさ (px) のマスごとに違う時刻で光る。隣のマスとは境目の近くだけで混ぜる
+// 位置 (キャンバスの px) ごとの瞬き。細かさ (px) のマスごとに違う時刻で光る。隣のマスとは境目の近くだけで混ぜる。
+// tw_b.yz = 1.8.1 までの余白との差 (余白の決め方を変えても、マスの置き方は前と同じ。1.8.2)
 float twinkle_field(float2 px) {
-    float2 g = px / max(tw_a.z, 1.0) - 0.5;
+    float2 g = (px + tw_b.yz) / max(tw_a.z, 1.0) - 0.5;
     float2 i = floor(g);
     float2 w = smoothstep(0.25, 0.75, g - i);
     float2 sd = tw_a.w * float2(13.17, 7.31);
@@ -305,15 +318,15 @@ void cs_prefilter(uint3 id : SV_DispatchThreadID) {
     if (any(q >= dst_size)) return;
     if (!in_rect(id.xy, wr)) return;  // 誰も読まない所 (S16)
     if (!in_act(id.xy)) {
-        // 元画像の外で、輪郭・画像ベースグローも届かない所 (S16): 元画像も光の元も 0
-        out0[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        out1[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        out1[id.xy] = float4(0.0, 0.0, 0.0, 0.0);  // 元画像の外で、輪郭・画像ベースグローも届かない所 (S16): 光の元は 0
         return;
     }
     int2 p = q - offset;
     float4 c = float4(0.0, 0.0, 0.0, 0.0);
-    if (all(p >= 0) && all(p < src_size)) c = tex0.Load(int3(p, 0));
-    out0[id.xy] = c;
+    if (all(p >= 0) && all(p < src_size)) {
+        c = finite4(tex0.Load(int3(p, 0)));
+        out0[uint2(p)] = c;  // 元画像の写し (合成で読む。本体の画像は書き込み先になるので)
+    }
 
     // しきい値は見た目の明るさ (入力の値の色) で比べる
     float3 straight = (c.a > 1e-6) ? max(c.rgb, 0.0) / c.a : float3(0.0, 0.0, 0.0);
@@ -335,7 +348,7 @@ void cs_prefilter(uint3 id : SV_DispatchThreadID) {
             float a0 = (ring == 0) ? 0.0 : 0.3926991;  // 外の輪は 22.5° ずらす
             [unroll] for (int k = 0; k < 8; ++k) {
                 float th = a0 + 0.7853982 * k;
-                float4 sm = tex0.SampleLevel(lin_border, (ps + r * float2(cos(th), sin(th))) / float2(src_size), 0);
+                float4 sm = finite4(tex0.SampleLevel(lin_border, (ps + r * float2(cos(th), sin(th))) / float2(src_size), 0));
                 amin = min(amin, sm.a);
                 if (sm.a > cmax.a) cmax = sm;
                 amax = max(amax, sm.a);
@@ -348,7 +361,7 @@ void cs_prefilter(uint3 id : SV_DispatchThreadID) {
         else light = (ibg == 3) ? light + elight : elight;  // 加算 / 置き換え
     } else if (ibg != 0) {
         // 画像ベースグロー: 光の元を別の画像 (画像ファイル / 別のレイヤー) にする・掛ける・足す
-        float4 im = tex2.SampleLevel(lin_border, layer_uv(float2(id.xy), l0_m, l0_c, l0_s), 0);
+        float4 im = finite4(tex2.SampleLevel(lin_border, layer_uv(float2(id.xy), l0_m, l0_c, l0_s), 0));
         float3 ist = (im.a > 1e-6) ? max(im.rgb, 0.0) / im.a : float3(0.0, 0.0, 0.0);
         float3 il = decode_w(ist) * im.a;
         if (ibg == 2) light *= il;  // 乗算: 元の光に画像の色を掛ける
@@ -367,7 +380,7 @@ void cs_prefilter(uint3 id : SV_DispatchThreadID) {
         contrib *= v;
     }
     contrib *= position_mask(float2(id.xy));  // 位置マスク (光の元に掛けるとき)
-    out1[id.xy] = float4(light * contrib, 0.0);
+    out1[id.xy] = float4(cap3(light * contrib), 0.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -429,7 +442,7 @@ void cs_warp(uint3 id : SV_DispatchThreadID) {
         }
         sum += c;
     }
-    out0[id.xy] = float4(sum / float(max(taps, 1)), 0.0);
+    out0[id.xy] = float4(cap3(sum / float(max(taps, 1))), 0.0);
 }
 
 // この段 (tex0、dst_size) を 2 次元のガウスでぼかして読む (S11)。組 (2 画素) は線形補間 1 回で読む。
@@ -437,16 +450,19 @@ void cs_warp(uint3 id : SV_DispatchThreadID) {
 // kx, kx1 = 横の重み (bk0, bk1.x と同じ並び)
 float3 blur_tex(Texture2D<float4> tx, float2 uv, float2 size, float4 kx, float kx1) {
     float2 t = 1.0 / size;
-    int k = (int)bk1.y;
     float ox[5] = {-kx.w, -kx.y, 0.0, kx.y, kx.w};
     float wx[5] = {kx1, kx.z, kx.x, kx.z, kx1};
     float o[5] = {-bk0.w, -bk0.y, 0.0, bk0.y, bk0.w};
     float w[5] = {bk1.x, bk0.z, bk0.x, bk0.z, bk1.x};
     float3 s = float3(0.0, 0.0, 0.0);
-    [unroll] for (int j = 0; j < 5; ++j) {
-        [unroll] for (int i = 0; i < 5; ++i) {
-            if (abs(j - 2) <= k && abs(i - 2) <= k)
-                s += tx.SampleLevel(lin_border, uv + float2(ox[i], o[j]) * t, 0).rgb * (wx[i] * w[j]);
+    // 組の数 (bk1.y) での分かれ目は 1 回だけにする (1.8.2。前は 1 画素の読み取りごとに分かれていた)
+    [branch] if (bk1.y > 1.5) {  // 品質「高」: 5x5
+        [unroll] for (int j = 0; j < 5; ++j) {
+            [unroll] for (int i = 0; i < 5; ++i) s += tx.SampleLevel(lin_border, uv + float2(ox[i], o[j]) * t, 0).rgb * (wx[i] * w[j]);
+        }
+    } else {  // 品質「低」「標準」: 3x3
+        [unroll] for (int j3 = 1; j3 < 4; ++j3) {
+            [unroll] for (int i3 = 1; i3 < 4; ++i3) s += tx.SampleLevel(lin_border, uv + float2(ox[i3], o[j3]) * t, 0).rgb * (wx[i3] * w[j3]);
         }
     }
     return s;
@@ -456,19 +472,18 @@ float3 blur_level(float2 uv) {
     return blur_tex(tex0, uv, float2(dst_size), own_x ? l0_m : bk0, own_x ? l0_c.x : bk1.x);
 }
 
-// 1 つ小さい段をテント (1-2-1) で拡大して読む (uv は小さい段の uv)
+// 1 つ小さい段をテント (1-2-1) で拡大して読む (uv は小さい段の uv)。
+// 1.8.2: 線形補間 9 回を、同じ重みになる 4 回にまとめた (画素の値は同じ)。画素の位置 i + f のとき、1 軸あたりの重みは
+// 画素 i-1, i, i+1, i+2 に (1-f, 2-f, 1+f, f) / 4。2 画素ずつの組にして、組の中の比は線形補間に任せる
 float3 up_tent(Texture2D<float4> tx, float2 uv, float2 size) {
-    float2 t = 1.0 / size;
-    float3 u = tx.SampleLevel(lin_border, uv + t * float2(-1.0, -1.0), 0).rgb;
-    u += tx.SampleLevel(lin_border, uv + t * float2(0.0, -1.0), 0).rgb * 2.0;
-    u += tx.SampleLevel(lin_border, uv + t * float2(1.0, -1.0), 0).rgb;
-    u += tx.SampleLevel(lin_border, uv + t * float2(-1.0, 0.0), 0).rgb * 2.0;
-    u += tx.SampleLevel(lin_border, uv, 0).rgb * 4.0;
-    u += tx.SampleLevel(lin_border, uv + t * float2(1.0, 0.0), 0).rgb * 2.0;
-    u += tx.SampleLevel(lin_border, uv + t * float2(-1.0, 1.0), 0).rgb;
-    u += tx.SampleLevel(lin_border, uv + t * float2(0.0, 1.0), 0).rgb * 2.0;
-    u += tx.SampleLevel(lin_border, uv + t * float2(1.0, 1.0), 0).rgb;
-    return u / 16.0;
+    float2 p = uv * size - 0.5;
+    float2 i = floor(p);
+    float2 f = p - i;
+    float2 g0 = (3.0 - 2.0 * f) * 0.25, g1 = (1.0 + 2.0 * f) * 0.25;
+    float2 h0 = (i - 0.5 + (2.0 - f) / (3.0 - 2.0 * f)) / size;  // 画素 i-1, i の組 (画素中心 = 番号 + 0.5)
+    float2 h1 = (i + 1.5 + f / (1.0 + 2.0 * f)) / size;          // 画素 i+1, i+2 の組
+    return g0.y * (g0.x * tx.SampleLevel(lin_border, float2(h0.x, h0.y), 0).rgb + g1.x * tx.SampleLevel(lin_border, float2(h1.x, h0.y), 0).rgb) +
+           g1.y * (g0.x * tx.SampleLevel(lin_border, float2(h0.x, h1.y), 0).rgb + g1.x * tx.SampleLevel(lin_border, float2(h1.x, h1.y), 0).rgb);
 }
 
 [numthreads(8, 8, 1)]
@@ -496,7 +511,7 @@ void cs_upcombine(uint3 id : SV_DispatchThreadID) {
         // 1 つ小さい段をテント (1-2-1) で拡大して足す
         s += up_tent(tex1, uv_small, float2(src_size));
     }
-    out0[id.xy] = float4(s, 0.0);
+    out0[id.xy] = float4(cap3(s), 0.0);
 }
 
 // トーンマッピング (リニアの光)。1 = ソフト: 0.8 までそのまま、上を 1 へなめらかに丸める
@@ -552,14 +567,14 @@ float procedural_dirt(float2 x, float size, float seed, bool twinkle) {
 [numthreads(8, 8, 1)]
 void cs_shine(uint3 id : SV_DispatchThreadID) {
     if (any(int2(id.xy) >= dst_size)) return;
-    float2 x = (float2(id.xy) + 0.5) / float2(dst_size) * shine_b.xy;  // キャンバスの px
+    float2 x = (float2(id.xy) + 0.5) / float2(dst_size) * shine_b.xy;  // キャンバスの px (光芒の画像の左上から測る。1.8.2)
     float2 c = shine_a.xy;
     float3 sum = float3(0.0, 0.0, 0.0);
     float ws = 0.0;
     for (int k = 0; k < taps; ++k) {
         float m = exp(-shine_a.z * k);
         float w = exp(-shine_a.w * k);
-        float3 v = tex0.SampleLevel(lin_border, (c + (x - c) * m) * shine_b.zw, 0).rgb;
+        float3 v = tex0.SampleLevel(lin_border, (c + (x - c) * m + p1.xy) * shine_b.zw, 0).rgb;
         if ((flags & 16) != 0) v *= soft_threshold(max3(v), p0.x, p0.y);
         sum += v * w;
         ws += w;
@@ -600,7 +615,8 @@ float3 ray_line(Texture2D<float4> t, int i, float2 xy) {
 [numthreads(8, 8, 1)]
 void cs_composite(uint3 id : SV_DispatchThreadID) {
     if (any(int2(id.xy) >= dst_size)) return;
-    float4 base = in_rect(id.xy, wr) ? tex0.Load(int3(id.xy, 0)) : float4(0.0, 0.0, 0.0, 0.0);  // 外は書いていない (= 0)。S16
+    int2 bp = int2(id.xy) - offset;  // 元画像の写し (base) は余白なしの大きさ。余白では 0 (1.8.2)
+    float4 base = (all(bp >= 0) && all(bp < src_size)) ? tex0.Load(int3(bp, 0)) : float4(0.0, 0.0, 0.0, 0.0);
     float4 o;
     if ((flags & (1 << 17)) != 0) {
         // 表示 = グローの入力: しきい値・マスクをかけた光の元 (キャンバスの段 0、リニア) を見る
@@ -657,7 +673,7 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
     }
     if ((flags & (1 << 9)) != 0) {
         // 光芒 (S13): 縮めた画像を 3 次 B スプラインで拡大し、角度ごとのムラを掛ける
-        float3 sh = sample_bspline(tex12, (float2(id.xy) + 0.5) / float2(dst_size), shine_d.zw);
+        float3 sh = sample_bspline(tex12, (float2(id.xy) + 0.5 - shine_b.xy) / shine_b.zw, shine_d.zw);
         float n = shine_mura(float2(id.xy));
         float f = lerp(1.0, 3.0 * n * n, saturate(shine_c.z));
         glow += max(sh, 0.0) * f * shine_color.rgb;
@@ -717,6 +733,6 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
     float a;
     if ((flags & (1 << 18)) == 0) a = glow_only ? saturate(max3(e)) : max(b.a, saturate(max3(e)));
     else a = glow_only ? 0.0 : b.a;
-    o = float4(e, a);
+    o = float4(cap3(e), a);
     out0[id.xy] = o;
 }

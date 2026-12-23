@@ -164,6 +164,8 @@ void set_twinkle(GlowConstants& c, const Twinkle& t, const TwinkleCommon& common
     c.tw_a[2] = std::max(common.cell, 1.0f);
     c.tw_a[3] = common.seed;
     c.tw_b[0] = common.time;
+    c.tw_b[1] = common.shift_x;
+    c.tw_b[2] = common.shift_y;
 }
 
 void set_pmask(GlowConstants& c, int& flags, const GpuPositionMask& m) {
@@ -210,24 +212,28 @@ Pipeline& pipeline() {
 }
 
 bool Pipeline::ensure_device(ID3D11Device* device, std::wstring& error) {
-    if (device_.Get() == device && cs_prefilter_ && cs_down_ && cs_warp_ && cs_upcombine_ && cs_shine_ && cs_composite_)
-        return true;
+    if (device_.Get() == device) {
+        if (ready_) return true;
+        if (!device_error_.empty()) return error = device_error_, false;
+    }
     *this = Pipeline{};
     device_ = device;
-    if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return error = L"D3D11 の機能レベル 11_0 未満 (未対応)", false;
-    if (!compile_cs(device, "cs_prefilter", cs_prefilter_, error)) return false;
-    if (!compile_cs(device, "cs_down", cs_down_, error)) return false;
-    if (!compile_cs(device, "cs_warp", cs_warp_, error)) return false;
-    if (!compile_cs(device, "cs_upcombine", cs_upcombine_, error)) return false;
-    if (!compile_cs(device, "cs_shine", cs_shine_, error)) return false;
-    if (!compile_cs(device, "cs_composite", cs_composite_, error)) return false;
+    const auto fail = [&](const std::wstring& why) { return error = device_error_ = why, false; };
+    if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return fail(L"D3D11 の機能レベル 11_0 未満 (未対応)");
+    const struct {
+        const char* entry;
+        ComPtr<ID3D11ComputeShader>* out;
+    } shader_list[] = {{"cs_prefilter", &cs_prefilter_}, {"cs_down", &cs_down_},   {"cs_warp", &cs_warp_},
+                       {"cs_upcombine", &cs_upcombine_}, {"cs_shine", &cs_shine_}, {"cs_composite", &cs_composite_}};
+    for (const auto& s : shader_list)
+        if (!compile_cs(device, s.entry, *s.out, error)) return fail(error);
 
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = sizeof(GlowConstants);
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     HRESULT hr = device->CreateBuffer(&bd, nullptr, &cb_);
-    if (FAILED(hr)) return error = hr_text(L"CreateBuffer(定数)", hr), false;
+    if (FAILED(hr)) return fail(hr_text(L"CreateBuffer(定数)", hr));
 
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -235,15 +241,23 @@ bool Pipeline::ensure_device(ID3D11Device* device, std::wstring& error) {
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sd.MaxLOD = D3D11_FLOAT32_MAX;  // BorderColor は {0,0,0,0} (透明)
     hr = device->CreateSamplerState(&sd, &lin_border_);
-    if (FAILED(hr)) return error = hr_text(L"CreateSamplerState(線形)", hr), false;
+    if (FAILED(hr)) return fail(hr_text(L"CreateSamplerState(線形)", hr));
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     hr = device->CreateSamplerState(&sd, &point_border_);
-    if (FAILED(hr)) return error = hr_text(L"CreateSamplerState(補間なし)", hr), false;
+    if (FAILED(hr)) return fail(hr_text(L"CreateSamplerState(補間なし)", hr));
 
     own_state_ = create_own_state(device);
     pool_.reset(device);
     timer_.reset(device);
+    ready_ = true;
     return true;
+}
+
+void Pipeline::abandon() {
+    prepared_ = false;
+    base_ = canvas0_ = glow_ = streak_ = wide_ = shine_ = nullptr;
+    rays_.clear();
+    pool_.clear();
 }
 
 void Pipeline::dispatch(ID3D11DeviceContext* ctx, const Pass& pass) {
@@ -661,6 +675,12 @@ bool Pipeline::make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& 
 }
 
 bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error) {
+    if (prepare_layers(src, params, error)) return true;
+    abandon();
+    return false;
+}
+
+bool Pipeline::prepare_layers(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error) {
     prepared_ = false;
     base_ = canvas0_ = glow_ = streak_ = wide_ = shine_ = nullptr;
     rays_.clear();
@@ -682,8 +702,7 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
     const GlowPlan& plan = plan_;
     const int sw = static_cast<int>(sd.Width), sh = static_cast<int>(sd.Height);
     const Size canvas = plan.canvas;
-    if (canvas.width != sw + 2 * plan.margin || canvas.height != sh + 2 * plan.margin)
-        return error = L"計画の大きさと元画像の大きさが合わない", false;
+    if (canvas != expanded_size({sw, sh}, plan.margin)) return error = L"計画の大きさと元画像の大きさが合わない", false;
     const bool any_light = !plan.main.empty() || !plan.streak.empty() || !plan.rays.empty() || params.shine;
 
     ComPtr<ID3D11ShaderResourceView> mask_srv, ibg_srv;
@@ -691,7 +710,7 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
     if (!params.edge && params.ibg_mode != 0 && params.ibg && !make_srv(params.ibg, ibg_srv, L"画像ベースグロー", error)) return false;
 
     pool_.begin_frame(params.owner);
-    base_ = pool_.acquire(canvas.width, canvas.height, kWorkFormat, error);
+    base_ = pool_.acquire(sw, sh, kWorkFormat, error);
     if (!base_) return false;
     // キャンバスの段 0 (光の元) は光があるときだけ作る (1.4.0 と同じ。光が無いと「グローの入力」の表示は黒)。
     // 丸いグローの段 0 を兼ねるときは、その大きさ (偶数に揃える。キャンバスは左上に置く)
@@ -711,7 +730,7 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
             const float w = std::isfinite(params.edge_width) ? std::clamp(params.edge_width, 0.5f, 1e4f) : 1e4f;
             e = static_cast<int>(std::ceil(w)) + 2;
         }
-        src_rect = expand_rect(PixelRect{plan.margin, plan.margin, plan.margin + sw, plan.margin + sh}, e, c0);
+        src_rect = expand_rect(PixelRect{plan.margin.x, plan.margin.y, plan.margin.x + sw, plan.margin.y + sh}, e, c0);
     }
     // 丸いグローの段 0 = キャンバスの段 0 そのもの (写す処理を省く)。縦横比・角度なしで大きさが同じとき。
     // 丸いグローだけのときは上で大きさを合わせてある。光条・筋があるときはキャンバスが偶数の大きさのとき (S16)
@@ -722,8 +741,8 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
     // 前処理が書く範囲: 光の元を読むのが丸いグローだけ (光芒なし) なら、元画像の周り (+ 読む所の余裕) だけを書く。
     // 丸いグローが光の元を読むのは、段 1 の縮小と段 0 のぼかしだけ (どこまで読むかは write_guard)
     // (光条・筋・光芒・グローの入力の表示は光の元のどこでも読むので、そのときは全体を書く)
-    write_rect_ = (shared_rects && plan.main_only && !params.shine) ? expand_rect(src_rect, write_guard(plan.kernel), c0)
-                                                                    : full_rect(Size{1 << 20, 1 << 20});
+    const PixelRect write_rect = (shared_rects && plan.main_only && !params.shine) ? expand_rect(src_rect, write_guard(plan.kernel), c0)
+                                                                                    : full_rect(Size{1 << 20, 1 << 20});
 
     ComPtr<ID3D11DeviceContext> ctx;
     device_->GetImmediateContext(&ctx);
@@ -732,15 +751,20 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         StateGuard guard(ctx.Get(), own_state_.Get());
         guard_mode_ = guard.mode();
 
-        // 前処理: base とキャンバスの段 0 (縦横比・角度なしなら、これが丸いグローの段 0 になる。S8)
+        // 前処理: base とキャンバスの段 0 (縦横比・角度なしなら、これが丸いグローの段 0 になる。S8)。
+        // 光が無いときは base (元画像の写し) だけなので、元画像の大きさだけ動かす (1.8.2)
         Pass pre;
         pre.cs = cs_prefilter_.Get();
         pre.srv[0] = src_srv.Get();
         pre.uav[0] = base_->uav.Get();
         pre.uav[1] = canvas0_ ? canvas0_->uav.Get() : nullptr;
         set_size(pre.c.src_size, sw, sh);
-        set_size(pre.c.dst_size, c0.width, c0.height);
-        pre.c.offset[0] = pre.c.offset[1] = plan.margin;
+        const Size pre_size = canvas0_ ? c0 : Size{sw, sh};
+        set_size(pre.c.dst_size, pre_size.width, pre_size.height);
+        if (canvas0_) {
+            pre.c.offset[0] = plan.margin.x;
+            pre.c.offset[1] = plan.margin.y;
+        }
         pre.c.p0[0] = params.threshold;
         pre.c.p0[1] = params.threshold_soft;
         pre.c.p0[2] = params.saturation_bias;
@@ -765,11 +789,13 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         }
         if (params.pmask.on_source) set_pmask(pre.c, flags, params.pmask);
         pre.c.flags = flags;
-        set_act(pre.c.act, src_rect);
-        set_act(pre.c.wr, write_rect_);
+        if (canvas0_) {
+            set_act(pre.c.act, src_rect);
+            set_act(pre.c.wr, write_rect);
+        }
         set_color_space(pre.c, cs_);
-        pre.width = c0.width;
-        pre.height = c0.height;
+        pre.width = pre_size.width;
+        pre.height = pre_size.height;
         dispatch(ctx.Get(), pre);
         timer_.mark(ctx.Get(), L"前処理");
 
@@ -793,8 +819,10 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
                     m.iris = &plan.iris;
             }
             m.level0_from_canvas = share0;
-            m.wide = &wide_;
-            m.wide_level = &wide_level_;
+            if (params.wide) {
+                m.wide = &wide_;
+                m.wide_level = &wide_level_;
+            }
             glow_ = run_layer(ctx.Get(), plan.main, m, error);
             if (!glow_) return false;
             glow_level_ = plan.fuse_level0 ? 1 : std::clamp(plan.main.start_level, 0, plan.main.levels() - 1);
@@ -823,11 +851,12 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
         }
         if (params.shine) {
             // 光芒 (S13): 縮めた大きさで、中心へ向かって読む放射状のぼかしを 3 回重ねる
-            const int div = std::max(params.shine_div, 1);
-            const int w = std::max(1, (canvas.width + div - 1) / div), h = std::max(1, (canvas.height + div - 1) / div);
+            const ShineAxis gx = shine_w_ = shine_axis(canvas.width, plan.base_canvas.width, params.shine_div);
+            const ShineAxis gy = shine_h_ = shine_axis(canvas.height, plan.base_canvas.height, params.shine_div);
+            const float span[2] = {static_cast<float>(gx.size * gx.pitch), static_cast<float>(gy.size * gy.pitch)};
             PoolTexture* from = canvas0_;
             for (int k = 0; k < kShinePasses; ++k) {
-                PoolTexture* to = pool_.acquire(w, h, kWorkFormat, error);
+                PoolTexture* to = pool_.acquire(gx.size, gy.size, kWorkFormat, error);
                 if (!to) return false;
                 Pass p;
                 p.cs = cs_shine_.Get();
@@ -835,23 +864,26 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
                 p.uav[0] = to->uav.Get();
                 set_size(p.c.dst_size, to);
                 p.c.taps = kShineTaps;
-                p.c.shine_a[0] = params.shine_cx;
-                p.c.shine_a[1] = params.shine_cy;
+                p.c.shine_a[0] = params.shine_cx - static_cast<float>(gx.origin);
+                p.c.shine_a[1] = params.shine_cy - static_cast<float>(gy.origin);
                 p.c.shine_a[2] = params.shine_passes[static_cast<size_t>(k)].step;
                 p.c.shine_a[3] = params.shine_passes[static_cast<size_t>(k)].decay;
-                p.c.shine_b[0] = static_cast<float>(canvas.width);
-                p.c.shine_b[1] = static_cast<float>(canvas.height);
-                // 読む画像の uv / キャンバスの px。1 回目はキャンバスの段 0 (偶数に揃えてあることがある) の大きさで割る
-                const PoolTexture* scale = k == 0 ? canvas0_ : nullptr;
-                p.c.shine_b[2] = 1.0f / static_cast<float>(scale ? scale->width : canvas.width);
-                p.c.shine_b[3] = 1.0f / static_cast<float>(scale ? scale->height : canvas.height);
+                p.c.shine_b[0] = span[0];
+                p.c.shine_b[1] = span[1];
+                // 読む画像の uv / キャンバスの px。1 回目はキャンバスの段 0 (偶数に揃えてあることがある) を読む
+                p.c.shine_b[2] = 1.0f / (k == 0 ? static_cast<float>(canvas0_->width) : span[0]);
+                p.c.shine_b[3] = 1.0f / (k == 0 ? static_cast<float>(canvas0_->height) : span[1]);
+                if (k == 0) {
+                    p.c.p1[0] = static_cast<float>(gx.origin);
+                    p.c.p1[1] = static_cast<float>(gy.origin);
+                }
                 if (k == 0 && params.shine_threshold > 0.0f) {
                     p.c.flags |= 16;
                     p.c.p0[0] = params.shine_threshold;
                     p.c.p0[1] = params.threshold_soft;
                 }
-                p.width = w;
-                p.height = h;
+                p.width = to->width;
+                p.height = to->height;
                 dispatch(ctx.Get(), p);
                 if (from != canvas0_) TexturePool::release(from);
                 from = to;
@@ -865,6 +897,12 @@ bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::
 }
 
 bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std::wstring& error) {
+    if (composite(dst, params, error)) return true;
+    abandon();
+    return false;
+}
+
+bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, std::wstring& error) {
     if (!prepared_ || !base_) return error = L"prepare が済んでいない", false;
     prepared_ = false;
     if (!dst) return error = L"書き込み先のテクスチャが null", false;
@@ -872,9 +910,11 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
     dst->GetDevice(&device);
     if (device.Get() != device_.Get()) return error = L"元画像と書き込み先のデバイスが違う", false;
 
+    const GlowPlan& plan = plan_;
+    const Size canvas = plan.canvas;
     D3D11_TEXTURE2D_DESC dd{};
     dst->GetDesc(&dd);
-    if (static_cast<int>(dd.Width) != base_->width || static_cast<int>(dd.Height) != base_->height)
+    if (static_cast<int>(dd.Width) != canvas.width || static_cast<int>(dd.Height) != canvas.height)
         return error = L"書き込み先の大きさが余白付きの大きさと違う", false;
     if (!(dd.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) return error = L"書き込み先に UAV を作れない (bind に UAV が無い)", false;
     D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -884,25 +924,25 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
     HRESULT hr = device_->CreateUnorderedAccessView(dst, &ud, &dst_uav);
     if (FAILED(hr)) return error = hr_text(L"CreateUnorderedAccessView(書き込み先)", hr), false;
 
+    // レンズダートの画像を読めなければ、ダートなしで描く (ここでやめると、広げた後の空の画像が残ってオブジェクトが消える。1.8.2)
     ComPtr<ID3D11ShaderResourceView> dirt_srv;
-    if (params.dirt_mode == 2 && params.dirt && !make_srv(params.dirt, dirt_srv, L"レンズダート", error)) return false;
+    if (params.dirt_mode == 2 && params.dirt) make_srv(params.dirt, dirt_srv, L"レンズダート", error);
 
-    const GlowPlan& plan = plan_;
     ComPtr<ID3D11DeviceContext> ctx;
     device_->GetImmediateContext(&ctx);
     {
         StateGuard guard(ctx.Get(), own_state_.Get());
         guard_mode_ = guard.mode();
-        const Size canvas{base_->width, base_->height};
         Pass p;
         GlowConstants& c = p.c;
         p.cs = cs_composite_.Get();
         p.srv[0] = base_->srv.Get();
-        set_act(c.wr, write_rect_);  // S16: 前処理が書いていない所の元画像は 0
         p.srv[1] = glow_ ? glow_->srv.Get() : nullptr;  // 光なしなら null (読むと 0)
         p.uav[0] = dst_uav.Get();
         set_size(c.src_size, base_);
-        set_size(c.dst_size, base_);
+        set_size(c.dst_size, canvas.width, canvas.height);
+        c.offset[0] = plan.margin.x;
+        c.offset[1] = plan.margin.y;
         set_color_space(c, cs_);
         int flags = (params.glow_only ? 1 : 0) | (std::clamp(params.tint_mode, 0, 2) << 11);
         set4(c.tint, params.tint);
@@ -978,6 +1018,10 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
         if (shine_) {
             flags |= 1 << 9;
             p.srv[12] = shine_->srv.Get();
+            c.shine_b[0] = static_cast<float>(shine_w_.origin);
+            c.shine_b[1] = static_cast<float>(shine_h_.origin);
+            c.shine_b[2] = static_cast<float>(shine_w_.size * shine_w_.pitch);
+            c.shine_b[3] = static_cast<float>(shine_h_.size * shine_h_.pitch);
             c.shine_c[0] = shine_cx_;
             c.shine_c[1] = shine_cy_;
             c.shine_c[2] = std::clamp(params.shine_mura, 0.0f, 1.0f);
@@ -1020,8 +1064,8 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
         }
         p.srv[3] = params.view_input && canvas0_ ? canvas0_->srv.Get() : nullptr;
         c.flags = flags;
-        p.width = base_->width;
-        p.height = base_->height;
+        p.width = canvas.width;
+        p.height = canvas.height;
         dispatch(ctx.Get(), p);
         timer_.mark(ctx.Get(), L"書き込み");
     }

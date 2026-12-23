@@ -42,6 +42,8 @@ public:
     }
     // 処理の終わり。要らなくなったものを手放す (max_age 回使われていないものも)
     void end_frame(std::uint64_t max_age);
+    // 全部手放す (1.8.2)。処理が途中で失敗したとき、GPU のメモリをふさいだままにしない
+    void clear() { items_.clear(); }
     std::size_t bytes() const;
     std::size_t count() const { return items_.size(); }
     // 作れなかったので、使っていないものを手放して作り直した回数 (診断用)

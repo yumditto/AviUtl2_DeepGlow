@@ -131,6 +131,25 @@ IRIS_SET=shape python3 -I tools/emu_compare/iris_samples.py docs/S23_見本.png 
 - 偽の msvcrt に tan を足した。1.7.0 までは無くて引数がそのまま返り、絞りの多角形の倍率がずれていた (前の版との比較は両方同じにずれるので結果は変わらない。S19・S20 の見本は描き直した)
 - 1.7.0 と比べるときの `LUMINA_NEW_ITEMS` は `絞り::形,絞り::形の画像`
 
+## 画像の大きさが違う版どうしを比べる (PIXELS_TOL・margin_samples.py、1.8.2)
+
+1.8.2 は余白の決め方が違うので、出力の大きさが 1.8.1 と違い、画素は完全には一致しません。`PIXELS_TOL=1` を付けると、
+中央の重なる所を比べ、差が 1/255 を超えた場面を数えます (1 を超えて白く飛ぶ所は、その値の 1% まで)。
+
+```sh
+PIXELS_TOL=1 python3 -I tools/emu_compare/pixels.py random 21 25     # LUMINA_ORIG は 1.8.1
+PIXELS_TOL=1 python3 -I tools/emu_compare/pixels.py items 0 16       # 設定を 1 つずつ (16 に分けた 0 番目)
+PIXELS_TOL=1 PIXELS_FORCE='グロー::出現=0' python3 -I tools/emu_compare/pixels.py random 61 20  # 全部の場面で出現を 0 に
+python3 -I tools/emu_compare/margin_samples.py docs/S25_見本.png      # 前の版と並べた見本
+```
+
+- 余白が広がった場面では、前の版で切れていた縁の近くが明るくなるのは正しいので、暗くなった所だけを間違いとする。明るくなった場面の数と、
+  前の版にしか無い外側に残っていた光 (狭めて失った光) の最大は、最後の行に出す
+- ディザの粒の並びは画像の左上からの位置で決まるので、オブジェクトの場面ではディザを切って比べる
+- sweep.py は GPU への指示を比べるので、1.8.1 と 1.8.2 の比較には使えない (1.8.2 以降どうしなら使える)
+- user_preset_check.py に、動きの付いた値 (`e.refuse_moving` で本体が受け付けない場合も)・書き込みの失敗 (`e.write_fails`・`e.move_fails`)・
+  プラグインの終了の確認を足した
+
 ## 限界
 
 - sweep.py・buttons.py はシェーダそのものは動かさない (シェーダの文が同じことは別に確かめる)。シェーダを変えた版どうしは pixels.py で比べる

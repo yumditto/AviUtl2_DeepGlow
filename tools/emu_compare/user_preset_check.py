@@ -1,10 +1,12 @@
-"""1.6.0 の自作プリセット (今の設定を保存 / カスタム (ファイル) で適用) を疑似環境で確かめる。
+r"""1.6.0 の自作プリセット (今の設定を保存 / カスタム (ファイル) で適用) を疑似環境で確かめる。
 
 本体の .auf2 を疑似 CPU で動かし、ボタンを押す。ファイルは emu_d3d の仮のファイル置き場 (e.vfs) に書かれる。
   1. 保存 (1.6.1): ボタンでは値を読むだけで、呼び出しのあと (タイマー) に「名前を付けて保存」の窓を出し、選んだ場所に
      プリセット・診断のほかの項目を「設定名=値」で書く。初めはドキュメント\LuminousGlow\プリセット、次からは前のフォルダ。キャンセルでは何も書かない
   2. 適用: ファイルの値に戻る。ファイルに無い項目は初期値。プリセット・診断は書かない
   3. 無いファイル・違うファイル・ファイル未選択では何も書かない
+  4. 動きを付けた値 (「10.0,250.0,直線移動,0」) もそのまま戻る。本体が受け付けなければ始まりの値 (1.8.2)
+  5. 書く途中で失敗しても前のファイルが残る。終了のとき、待っている保存の窓を取り消す (1.8.2)
 
 使い方: LUMINA_NEW=... python3 user_preset_check.py
 """
@@ -76,5 +78,36 @@ for p, word in [('C:\\none.lgpreset', '読めなかった'), ('C:\\x.lgpreset', 
     hv2['プリセット::ファイル'] = p
     calls, log = e.press('プリセット::適用', hv2)
     check(not [c for c in calls if c[0] == 'set'] and any(word in l for l in log), f'{p!r}: 何も書かず「{word}」')
+
+# 動きを付けた値 (1.8.2)
+moving = {'半径': '10.0,250.0,直線移動,0', 'グロー::出現': '0.0,100.0,補間移動,3|0.5', '露出': '1.50', '角度': '-45.00,90.00,回転,0'}
+e.save_choice = 'D:\\私のプリセット\\動き.lgpreset'
+e.press('プリセット::設定を保存', moving); e.fire_timers()
+now = {'半径': '33.0', '露出': '0.00', 'グロー::出現': '1.0,2.0,直線移動,0', '角度': '0.00', 'プリセット::種類': 'カスタム (ファイル)', 'プリセット::ファイル': e.save_choice}
+calls, log = e.press('プリセット::適用', now)
+sets = {c[1]: c[2] for c in calls if c[0] == 'set'}
+check(all(sets.get(k) == v for k, v in moving.items()), f'動きを付けた値: {[sets.get(k) for k in moving]}')
+e.refuse_moving = True
+calls, log = e.press('プリセット::適用', now)
+last = {c[1]: c[2] for c in calls if c[0] == 'set'}
+check([float(last[k]) for k in moving] == [10, 0, 1.5, -45] and not any('書けなかった' in l for l in log), f'動きを受け付けない本体では始まりの値: {[last.get(k) for k in moving]}')
+e.refuse_moving = False
+
+# 書く途中の失敗 (1.8.2)
+old = dict(e.vfs); e.log = []
+e.write_fails = True
+e.press('プリセット::設定を保存', {'半径': '77.0'}); e.fire_timers()
+e.write_fails = False
+check(e.vfs == old and any('書けなかった' in l for l in e.log), f'書けないとき、前のファイルが残る。ログ: {e.log[-1:]}')
+e.move_fails = True
+e.press('プリセット::設定を保存', {'半径': '78.0'}); e.fire_timers()
+e.move_fails = False
+check('半径=78.0' in e.vfs[e.save_choice].decode('utf-8') and set(e.vfs) == set(old), '名前を置き換えられない所では、直接書く')
+
+# 終了: 待っている保存の窓を取り消す (1.8.2)。DLL が外れたあとにタイマーが呼ばれると本体が落ちる
+e.press('プリセット::設定を保存', {'半径': '79.0'})
+check(len(e.timers) == 1, '保存の窓を待っている')
+e.call(e.exports['UninitializePlugin'])
+check(not e.timers, '終了のとき、待っている保存の窓を取り消す')
 print(f'{bad} NG')
 sys.exit(1 if bad else 0)
