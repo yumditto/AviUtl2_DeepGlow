@@ -6,6 +6,7 @@ GPU の無い環境で、明るさの基準 (core の kBaseGain) や半径の対
 
 注意 (1.4.2): この試算は S7 の式 (段を 2^n に揃える前のピラミッドなど) のままで、S8 以降の変更 (段の中心合わせ・
 段 0 の合成・光条・光芒・色空間など) は入っていない。1.4.0 と同じ動きかどうかは tools/emu_compare で確かめる。
+1.8.1 の筋 (段が少ないときなめらかに作る) は入っている。余白を広げる分は入っていない。
 1.5.0 の絞り (アイリス) もここには入っていない。絞りの式 (核の形) は core/src/iris.cpp と iris.hlsl にあり、
 tools/emu_compare/iris_check.py が同じ式を numpy で作り直してシェーダの結果と比べる。見本は iris_samples.py が本物のシェーダで描く。
 使い方: python3 tools/simulate_glow.py 出力.png
@@ -24,6 +25,7 @@ K_STREAK_GAIN = 0.15
 K_TAIL = 2.0
 K_ASPECT_STOPS = 3.0
 K_STREAK_THIN_STOPS = 7.0
+K_STREAK_SMOOTH = (2.0, 2.4)  # 実数の段数がこの間で、なめらかに作る筋 (1.8.1) から今までの作り方へ移る
 K_MAX_WARP_TAPS = 128
 QUALITY = {  # blur_sigma, taps, down13, up_tent, level_sigma0
     0: (0.8, 2, False, False, 1.0),
@@ -51,6 +53,25 @@ def aspect_axes(aspect):
     e = min(max(aspect, 0.0), 2.0) - 1.0
     k = 2.0 ** (-K_ASPECT_STOPS * abs(e))
     return (k if e < 0 else 1.0), (k if e > 0 else 1.0)
+
+
+def blur_variance(sigma, taps):
+    k = [math.exp(-0.5 * n * n / (sigma * sigma)) for n in range(-taps, taps + 1)]
+    return sum(v * n * n for v, n in zip(k, range(-taps, taps + 1))) / sum(k)
+
+
+def smooth_sigma(sigma, taps, k):
+    """B スプラインで縮める・拡大するときに増える広がり (k × 5/12) を引いた、横のぼかしの σ (core の smooth_blur_kernel)"""
+    want, lo, hi = blur_variance(sigma, taps) - k * 5 / 12, 0.1, sigma
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if blur_variance(mid, taps) < want else (lo, mid)
+    return hi
+
+
+def bspline(t):
+    t = np.abs(t)
+    return (np.maximum(2 - t, 0) ** 3 - 4 * np.maximum(1 - t, 0) ** 3) / 6
 
 
 def level_weights(mode, falloff, gain, target, s0, by_size):
@@ -166,7 +187,11 @@ def glow_plan(radius, w, h, expand=True, falloff=2.0, mode=0, aspect=1.0, angle=
         t = min(max(streak_thickness, 0.0), 1.0)
         sky = 2.0 ** (-1.0 - (K_STREAK_THIN_STOPS - 1.0) * (1.0 - t))
         # 細い筋ほど光が長く薄まるので、太さの平方根で明るさを補う
-        plan["streak"] = build_layer(slen, 1.0, sky, streak_angle, 0, 2.0, K_STREAK_GAIN / math.sqrt(sky), 0, cw, ch, q)
+        L = build_layer(slen, 1.0, sky, streak_angle, 0, 2.0, K_STREAK_GAIN / math.sqrt(sky), 0, cw, ch, q)
+        real = math.log2(max(slen * sky * 0.5, 1e-9) / q[4]) + 1.0
+        a, b = K_STREAK_SMOOTH
+        L["smooth"] = min(max((b - real) / (b - a), 0.0), 1.0)
+        plan["streak"] = L
     return plan
 
 
@@ -220,22 +245,28 @@ def warp_sample(canvas0, cw, ch, L, extra_t=0.0, soft=0.25):
     x = B[0, 0] * ux + B[0, 1] * uy + cw / 2
     y = B[1, 0] * ux + B[1, 1] * uy + ch / 2
     out = np.zeros((wh, ww, 3), np.float32)
-    n = L["taps"]
+    sm = L.get("smooth", 0.0)  # なめらかに作る筋 (1.8.1): 4 画素分を、箱と 3 次 B スプラインを混ぜた重みで読む
+    n = L["taps"] * (4 if sm > 0 else 1)
     for k in range(n):
         o = k - (n - 1) / 2
+        d = abs(o) / L["taps"]
+        wt = 4 * ((1 - sm) * (d < 0.5) + sm * float(bspline(d))) if sm > 0 else 1.0
         xs, ys = x + L["step"][0] * o, y + L["step"][1] * o
         c = sample(canvas0, xs, ys)
         if extra_t > 0:
             t_lin = float(srgb_to_linear(np.array(extra_t)))
             c = c * soft_threshold(c.max(axis=2, keepdims=True), t_lin, soft)
-        out += c
+        out += c * np.float32(wt)
     return out / n
 
 
-def blur(img, sigma, taps):
+def blur(img, sigma, taps, sigma_x=None):
     k = np.array([math.exp(-n * n / (2 * sigma ** 2)) for n in range(-taps, taps + 1)], np.float32)
     k /= k.sum()
-    img = cv2.filter2D(img, -1, k.reshape(1, -1), borderType=cv2.BORDER_CONSTANT)
+    sx = sigma_x or sigma
+    kx = np.array([math.exp(-n * n / (2 * sx ** 2)) for n in range(-taps, taps + 1)], np.float32)
+    kx /= kx.sum()
+    img = cv2.filter2D(img, -1, kx.reshape(1, -1), borderType=cv2.BORDER_CONSTANT)
     return cv2.filter2D(img, -1, k.reshape(-1, 1), borderType=cv2.BORDER_CONSTANT)
 
 
@@ -279,7 +310,8 @@ def run_layer(l0, cw, ch, L, q, extra_t=0.0, soft=0.25, shift=None):
     acc = None
     wide = None
     for i in range(n - 1, L["start"] - 1, -1):
-        lv = blur(levels[i], q[0], q[1])
+        sm = L.get("smooth", 0.0) if i == 0 else 0.0
+        lv = blur(levels[i], q[0], q[1], smooth_sigma(q[0], q[1], sm) if sm > 0 else None)
         if shift and L["level_pos"][i] > 0:
             lv = shift_level(lv, L, L["level_pos"][i], shift)
         s_ = lv * np.asarray(L["weights"][i], np.float32)
@@ -309,6 +341,16 @@ def read_layer_at(acc, cw, ch, L, blocky, dx, dy):
     if blocky:
         return cv2.remap(acc, np.floor(px).astype(np.float32), np.floor(py).astype(np.float32), cv2.INTER_NEAREST,
                          borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    sm = L.get("smooth", 0.0)
+    if sm > 0:  # なめらかに作る筋 (1.8.1): 横だけ、線形補間と 3 次 B スプラインを混ぜて拡大する
+        i = np.floor(px - 0.5)
+        f = px - 0.5 - i
+        out = np.zeros((ch, cw, 3), np.float32)
+        for n in range(-1, 3):
+            d = np.abs(n - f)
+            wt = (1 - sm) * np.maximum(1 - d, 0) + sm * bspline(d)
+            out += sample(acc, i + n + 0.5, py) * wt[..., None].astype(np.float32)
+        return out
     return sample(acc, px, py)
 
 

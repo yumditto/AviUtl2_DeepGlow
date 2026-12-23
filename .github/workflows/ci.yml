@@ -70,8 +70,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & build/plugin/Release/deepglow_host_check.exe build/plugin/Release/LuminousGlow_NoButtons.auf2
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & build/plugin/Release/deepglow_host_check.exe build/plugin/Release/LuminousGlow_HideTest.auf2
-          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: シェーダを fxc でコンパイルできるか確かめる
         shell: pwsh
         run: |
@@ -96,6 +94,5 @@ jobs:
           path: |
             build/plugin/Release/LuminousGlow.auf2
             build/plugin/Release/LuminousGlow_NoButtons.auf2
-            build/plugin/Release/LuminousGlow_HideTest.auf2
           if-no-files-found: error
           retention-days: 30

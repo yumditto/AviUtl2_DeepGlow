@@ -48,9 +48,38 @@ BlurKernel blur_kernel(double sigma, int taps) {
     return k;
 }
 
+namespace {
+
+// blur_kernel の重みの分散 (画素²)
+double blur_variance(double sigma, int taps) {
+    double sum = 1.0, var = 0.0;
+    for (int i = 1; i <= taps; ++i) {
+        const double w = std::exp(-0.5 * i * i / (sigma * sigma));
+        sum += 2.0 * w;
+        var += 2.0 * w * i * i;
+    }
+    return var / sum;
+}
+
+}  // namespace
+
+BlurKernel smooth_blur_kernel(double sigma, int taps, double k) {
+    const int t = std::clamp(taps, 0, 4);
+    const double sg = std::max(std::isfinite(sigma) ? sigma : 1.0, 0.1);
+    const double want = blur_variance(sg, t) - std::clamp(std::isfinite(k) ? k : 0.0, 0.0, 1.0) * 5.0 / 12.0;
+    double lo = 0.1, hi = sg;  // 分散は σ とともに増えるので、二分法で求める
+    for (int i = 0; i < 50; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        (blur_variance(mid, t) < want ? lo : hi) = mid;
+    }
+    return blur_kernel(hi, t);
+}
+
+int warp_reads(const Warp& w) { return std::max(w.taps, 1) * (w.smooth > 0.0f ? 4 : 1); }
+
 PixelRect warp_rect(PixelRect r, const Warp& w, Size canvas, Size level0) {
     if (r.empty()) return {};
-    const double taps = std::max(w.taps, 1);
+    const double taps = warp_reads(w);
     const double hx = std::abs(static_cast<double>(w.step[0])) * (taps - 1.0) * 0.5 + 2.0;
     const double hy = std::abs(static_cast<double>(w.step[1])) * (taps - 1.0) * 0.5 + 2.0;
     const double cx = canvas.width * 0.5, cy = canvas.height * 0.5;
@@ -289,6 +318,28 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, const QualityParams& q)
     return layer;
 }
 
+// 筋をなめらかに作る割合 (1.8.1)。target = いちばん外側の段の σ (作業空間の px)
+double streak_smoothness(double target, double sigma0) {
+    const double real = std::log2(std::max(target, 1e-9) / sigma0) + 1.0;
+    return std::clamp((kStreakSmoothEnd - real) / (kStreakSmoothEnd - kStreakSmoothFull), 0.0, 1.0);
+}
+
+// なめらかに作る筋が、余白で縦にまっすぐ切れて見えない長さ (キャンバスの px。1.8.1)。
+// 半径が小さいと、筋の広がりは半径ではなく作業空間の画素の大きさで決まるので、半径 × kTailFactor では足りない。
+// 広い光の縁から x σ 離れた所の明るさ ≒ 0.12 × 段の重み × exp(-x²/2) が kStreakCutLight になる所まで (読む範囲の 6 画素を上限に)
+double streak_reach(const LayerInput& in, double strength, const QualityParams& q) {
+    const double px = 1.0 / in.ky;  // 作業空間の 1 画素 = キャンバスの何 px か
+    const double sigma = std::sqrt(blur_variance(q.blur_sigma, q.taps) + 0.25);  // 段 0 の広がり (作業空間の px)
+    const std::vector<double> w = level_weights(in, in.radius * in.ky * 0.5, q.level_sigma0, kMaxLevels);
+    double reach = 0.0;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        const double ratio = 0.12 * w[i] * strength / kStreakCutLight;
+        if (!(ratio > 1.0)) continue;
+        reach = std::max(reach, std::ldexp(px, static_cast<int>(i)) * std::min(sigma * std::sqrt(2.0 * std::log(ratio)), 6.0));
+    }
+    return reach;
+}
+
 }  // namespace
 
 GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
@@ -298,13 +349,27 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     const double radius = std::max(finite_or(s.radius, 0.0), 0.0);
     const bool streak_on = s.streak.enabled && radius > 0.0;
     const double streak_len = streak_on ? radius * std::clamp(finite_or(s.streak.length, 3.0), 0.0, 20.0) : 0.0;
+    LayerInput st;  // 筋
+    st.radius = streak_len;
+    st.kx = 1.0;
+    st.ky = std::exp2(-1.0 - (kStreakThinStops - 1.0) * (1.0 - std::clamp(finite_or(s.streak.thickness, 0.35), 0.0, 1.0)));
+    st.angle_deg = s.streak.angle_deg;
+    st.gain = kStreakGain / std::sqrt(st.ky);  // 細い筋ほど光が長く薄まるので、太さの平方根で明るさを補う
+    // 段が少ない筋 (半径が小さい・とても細い) は、縁が作業空間の画素の形の階段に見えるので、なめらかに作る (1.8.1)
+    const double smooth = streak_len > 0.0 ? streak_smoothness(streak_len * st.ky * 0.5, plan.quality.level_sigma0) : 0.0;
     const bool rays_on = s.rays.enabled && radius > 0.0;
     const double ray_len = rays_on ? radius * std::clamp(finite_or(s.rays.length, 4.0), 0.0, 20.0) : 0.0;
     if (can_expand && s.expand) {
         const double amount = std::clamp(finite_or(s.expand_amount, 1.0), 0.0, 1.0);
         // 絞り (1.5.0): 形によっては光が 半径 × kTailFactor より遠くまで届くので、その分を足す (他の種類は今までどおり)
         const double glow_r = s.mode == GlowMode::Iris ? radius * std::max(1.0, iris_reach(s.iris) / kTailFactor) : radius;
-        const int glow = glow_margin(std::max({glow_r, streak_len, ray_len}), src, kTailFactor * amount);
+        double streak_r = streak_len;
+        if (smooth > 0.0) {
+            // 強さを動かしたとき 1px ずつ大きさが変わって毎フレーム作り直しにならないよう、16px 刻みに切り上げる
+            const double want = std::ceil(streak_reach(st, std::clamp(finite_or(s.streak.gain, 1.0), 0.0, 1e9), plan.quality) / 16.0) * 16.0;
+            streak_r += smooth * std::max(want / kTailFactor - streak_len, 0.0);
+        }
+        const int glow = glow_margin(std::max({glow_r, streak_r, ray_len}), src, kTailFactor * amount);
         const int shine = shine_margin(src, s.shine, amount);  // 広げる量を掛けてから切り上げる (1.4.0 と同じ)
         plan.margin = clamp_margin(std::max(glow, shine), src);
     }
@@ -330,13 +395,11 @@ GlowPlan make_glow_plan(const GlowSettings& s, Size src, bool can_expand) {
     if (s.mode == GlowMode::Iris && !plan.main.empty()) plan.iris = make_iris_plan(plan.main, s.iris, plan.quality, s.quality);
 
     if (streak_on && streak_len > 0.0) {
-        LayerInput st;
-        st.radius = streak_len;
-        st.kx = 1.0;
-        st.ky = std::exp2(-1.0 - (kStreakThinStops - 1.0) * (1.0 - std::clamp(finite_or(s.streak.thickness, 0.35), 0.0, 1.0)));
-        st.angle_deg = s.streak.angle_deg;
-        st.gain = kStreakGain / std::sqrt(st.ky);  // 細い筋ほど光が長く薄まるので、太さの平方根で明るさを補う
         plan.streak = build_layer(st, plan.canvas, plan.quality);
+        if (smooth > 0.0) {
+            plan.streak.warp.smooth = static_cast<float>(smooth);
+            plan.streak.kernel_x = smooth_blur_kernel(plan.quality.blur_sigma, plan.quality.taps, smooth);
+        }
     }
 
     if (rays_on && ray_len > 0.0) {

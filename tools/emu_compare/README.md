@@ -92,6 +92,16 @@ IRIS_SET=edge python3 -I tools/emu_compare/iris_samples.py docs/S20_見本.png  
 - 1.5.1 で絞りの定数が 1184 バイトになったので、replay.py の定数の置き場を 1 回 2048 バイトにした (前は 1024 で、はみ出した分が読めなかった)
 - 1.4.7 と比べるときの `LUMINA_NEW_ITEMS` は 1.5.1 から `絞り::羽根の数,絞り::丸み,絞り::回転,絞り::輪郭のくっきり`
 
+## なめらかに作る筋 (1.8.1)
+
+段が少ない筋は 1.8.0 と作り方が違うので、`SMOOTH_STREAK=1` を付けると、その場面を分けて数えます (それ以外は全部一致するはず)。
+
+```sh
+SMOOTH_STREAK=1 python3 -I tools/emu_compare/sweep.py items      # LUMINA_ORIG は 1.8.0
+SMOOTH_STREAK=1 python3 -I tools/emu_compare/pixels.py random 5 60
+python3 -I tools/emu_compare/streak_samples.py docs/S24_見本.png  # 前の版と並べた見本
+```
+
 ## 自作プリセットの確認 (user_preset_check.py、1.6.0)
 
 ```sh

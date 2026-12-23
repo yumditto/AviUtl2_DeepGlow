@@ -69,9 +69,6 @@ endfunction()
 deepglow_plugin(deepglow2 LuminousGlow)
 deepglow_plugin(deepglow2_nobuttons LuminousGlow_NoButtons)
 target_compile_definitions(deepglow2_nobuttons PRIVATE DEEPGLOW_NO_BUTTONS)
-# 確認用 (1.8.0): 1 つの項目に非表示の条件を 2 つ付けた版。実機で起動できれば、次の版で通常版にも入れる
-deepglow_plugin(deepglow2_hidetest LuminousGlow_HideTest)
-target_compile_definitions(deepglow2_hidetest PRIVATE DEEPGLOW_HIDE_TEST)
 if(MINGW)
   # ボタンなし版は std::string を直接使わないので、リンカが文字列の関数を libstdc++ の sstream (ロケール一式) から
   # 拾い、ファイルが 1.2 MB に膨らむ。先に文字列の部品 (string-inst) を拾わせて、1.4.0 と同じ 0.5 MB 前後にする

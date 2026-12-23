@@ -295,9 +295,10 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         p.srv[0] = run.canvas0->srv.Get();
         p.uav[0] = lv[0]->uav.Get();
         set_size(p.c.dst_size, lv[0]);
-        p.c.taps = layer.warp.taps;
+        p.c.taps = warp_reads(layer.warp);
         p.c.p1[0] = layer.warp.step[0];
         p.c.p1[1] = layer.warp.step[1];
+        p.c.p1[2] = layer.warp.smooth;
         set_layer(p.c.l0_m, p.c.l0_c, p.c.l0_s, layer.warp, layer.warp.b, run.canvas);
         if (run.extra_threshold > 0.0f) {
             p.c.flags |= 16;
@@ -375,6 +376,11 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         p.c.flags = run.q.up_tent ? 2 : 0;
         set4(p.c.bk0, run.kernel.bk0);
         set4(p.c.bk1, run.kernel.bk1);
+        if (i == 0 && layer.warp.smooth > 0.0f) {  // 1.8.1: 横の広がりは縮める・拡大するときに足す分だけ細くしてある
+            p.c.flags |= 16;
+            set4(p.c.l0_m, layer.kernel_x.bk0);
+            p.c.l0_c[0] = layer.kernel_x.bk1[0];
+        }
         if (smaller) {
             p.srv[1] = smaller->srv.Get();
             set_size(p.c.src_size, smaller);
@@ -954,6 +960,10 @@ bool Pipeline::present(ID3D11Texture2D* dst, const CompositeParams& params, std:
             p.srv[2] = streak_->srv.Get();
             set_read(c.l1_m, c.l1_c, c.l1_s, plan.streak, plan.streak.start_level, canvas);
             for (int i = 0; i < 3; ++i) c.streak_color[i] = params.streak_color[i];
+            if (plan.streak.warp.smooth > 0.0f) {  // なめらかに拡大する (1.8.1)
+                c.streak_color[3] = plan.streak.warp.smooth;
+                c.p0[1] = static_cast<float>(streak_->width);
+            }
         }
         const int nr = std::min(static_cast<int>(rays_.size()), kMaxRayLines);
         if (nr > 0) {

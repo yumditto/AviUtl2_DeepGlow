@@ -43,11 +43,7 @@
 
 using namespace deepglow::win;
 
-#ifdef DEEPGLOW_HIDE_TEST
-#define DG_VERSION L"1.8.0 (確認用)"
-#else
-#define DG_VERSION L"1.8.0"
-#endif
+#define DG_VERSION L"1.8.1"
 #define DG_LOG L"[LuminousGlow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -57,12 +53,13 @@ using namespace deepglow::win;
 #define DG_BUTTON(x) x,
 #define DG_PRESET(x) x,
 #endif
-// 確認用の版 (1.8.0): 1 つの項目に非表示の条件を 2 つ付けたもの。0.4.0 が本体の起動時に落ちたとき (S5) の原因かもしれない
-// ので、通常版では使わず、実機で起動できると分かってから入れる (docs/S23_実機確認.md)
-#ifdef DEEPGLOW_HIDE_TEST
-#define DG_HIDE2(x) x,
-#else
+// 1 つの項目に 2 つ目の非表示の条件を付ける (どれかに当てはまれば隠れる)。0.4.0 が本体の起動時に落ちたとき (S5) に疑った
+// 作りなので、1.8.0 の確認用の版で実機の起動と動きを確かめてから入れた (1.8.1)。ボタンなし版は、古い本体で起動できない
+// ときの控えなので使わない (欄が隠れないだけ)
+#ifdef DEEPGLOW_NO_BUTTONS
 #define DG_HIDE2(x)
+#else
+#define DG_HIDE2(x) x,
 #endif
 
 namespace {
@@ -145,7 +142,7 @@ auto hide_79 = FILTER_ITEM_HIDE_RULE(L"絞り::回転", L"グロー::種類", Op
 auto hide_80 = FILTER_ITEM_HIDE_RULE(L"絞り::輪郭のくっきり", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_83 = FILTER_ITEM_HIDE_RULE(L"絞り::形", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_84 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"グロー::種類", Op::NOT_EQUAL, 2);
-#ifdef DEEPGLOW_HIDE_TEST
+#ifndef DEEPGLOW_NO_BUTTONS
 auto hide_85 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"絞り::形", Op::NOT_EQUAL, 1);
 auto hide_86 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"絞り::形", Op::EQUAL, 1);
 #endif
@@ -223,7 +220,7 @@ auto hide_20 = FILTER_ITEM_HIDE_RULE(L"筋::しきい値", L"筋::有効", Op::E
 auto hide_21 = FILTER_ITEM_HIDE_RULE(L"筋::瞬き", L"筋::有効", Op::EQUAL, 0);
 auto hide_22 = FILTER_ITEM_HIDE_RULE(L"筋::瞬きの速さ", L"筋::有効", Op::EQUAL, 0);
 auto hide_82 = FILTER_ITEM_HIDE_RULE(L"筋::色の種類", L"筋::有効", Op::EQUAL, 0);
-#ifdef DEEPGLOW_HIDE_TEST
+#ifndef DEEPGLOW_NO_BUTTONS
 auto hide_87 = FILTER_ITEM_HIDE_RULE(L"筋::色", L"筋::色の種類", Op::EQUAL, 1);
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
@@ -920,6 +917,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
     settings.streak.length = streak_length.value;
     settings.streak.thickness = streak_thickness.value;
     settings.streak.angle_deg = streak_angle.value;
+    settings.streak.gain = std::exp2(streak_strength.value + exposure.value);
     settings.rays.enabled = rays_on.value;
     settings.rays.count = rays_count.value;
     settings.rays.length = rays_length.value;

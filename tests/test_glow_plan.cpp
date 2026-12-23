@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #include "deepglow/glow_plan.hpp"
@@ -385,6 +386,7 @@ TEST_CASE("warp_rect: 読む線が光の元の範囲に触れる作業空間の�
         w.b[2] = static_cast<float>(-a[2] / det);
         w.b[3] = static_cast<float>(a[0] / det);
         w.taps = 1 + static_cast<int>(rnd() * 16);
+        w.smooth = trial % 2 ? 0.5f : 0.0f;  // なめらかな筋は 4 画素分読む (1.8.1)
         w.step[0] = static_cast<float>((rnd() - 0.5) * 3.0);
         w.step[1] = static_cast<float>((rnd() - 0.5) * 3.0);
         const Size work{20 + static_cast<int>(rnd() * 300), 20 + static_cast<int>(rnd() * 300)};
@@ -401,8 +403,8 @@ TEST_CASE("warp_rect: 読む線が光の元の範囲に触れる作業空間の�
                 const double x = w.b[0] * u0 + w.b[1] * u1 + canvas.width * 0.5;
                 const double y = w.b[2] * u0 + w.b[3] * u1 + canvas.height * 0.5;
                 bool touch = false;
-                for (int n = 0; n < w.taps && !touch; ++n) {
-                    const double t = n - (w.taps - 1) * 0.5;
+                for (int n = 0; n < warp_reads(w) && !touch; ++n) {
+                    const double t = n - (warp_reads(w) - 1) * 0.5;
                     const double px = x + w.step[0] * t - 0.5, py = y + w.step[1] * t - 0.5;
                     const int tx = static_cast<int>(std::floor(px)), ty = static_cast<int>(std::floor(py));
                     touch = tx + 1 >= r.x0 && tx < r.x1 && ty + 1 >= r.y0 && ty < r.y1;
@@ -416,4 +418,116 @@ TEST_CASE("warp_rect: 読む線が光の元の範囲に触れる作業空間の�
             }
         }
     }
+}
+
+namespace {
+// ぼかしの重み (組を 1 画素ずつに戻したもの) の和と分散
+void kernel_stats(const BlurKernel& k, double& sum, double& var) {
+    sum = k.bk0[0];
+    var = 0.0;
+    const double wp[2] = {k.bk0[2], k.bk1[0]}, pos[2] = {k.bk0[1], k.bk0[3]};
+    for (int pr = 0; pr < static_cast<int>(k.bk1[1]); ++pr) {
+        const double a = 1 + 2 * pr, wb = wp[pr] * (pos[pr] - a), wa = wp[pr] - wb;
+        sum += 2.0 * wp[pr];
+        var += 2.0 * (wa * a * a + wb * (a + 1) * (a + 1));
+    }
+}
+}  // namespace
+
+TEST_CASE("なめらかな筋のぼかし: 広がりの合計は今までと同じ (1.8.1)") {
+    for (const Quality q : {Quality::Low, Quality::Standard, Quality::High}) {
+        const auto qp = quality_params(q);
+        double s0, v0;
+        kernel_stats(blur_kernel(qp.blur_sigma, qp.taps), s0, v0);
+        for (const double k : {0.0, 0.25, 0.5, 1.0}) {
+            const BlurKernel b = smooth_blur_kernel(qp.blur_sigma, qp.taps, k);
+            double s, v;
+            kernel_stats(b, s, v);
+            CHECK(near(s, 1.0, 1e-5));
+            // 箱 1/12 + 線形補間 1/6 と、B スプライン 1/3 を 2 回の間を k で混ぜた分散
+            CHECK(near(v + (1.0 - k) * (1.0 / 12.0 + 1.0 / 6.0) + k * 2.0 / 3.0, v0 + 0.25, 1e-4));
+            CHECK(b.bk1[1] == blur_kernel(qp.blur_sigma, qp.taps).bk1[1]);  // 組の数 (cs_upcombine の読む数) は同じ
+            CHECK(blur_reach(b) <= blur_reach(blur_kernel(qp.blur_sigma, qp.taps)));  // 0 の範囲の計算はそのまま使える
+            CHECK(b.bk0[2] >= 0.0f);
+        }
+    }
+}
+
+TEST_CASE("筋をなめらかに作るのは段が少ないときだけ (1.8.1)") {
+    GlowSettings s;
+    s.streak.enabled = true;
+    const Size src{1920, 1080};
+    // 初期値の半径 100 と、プリセットの「アナモルフィック」(半径 80・長さ 6・太さ 0.15) は今までと同じ
+    CHECK(make_glow_plan(s, src, false).streak.warp.smooth == 0.0f);
+    s.radius = 80.0;
+    s.streak.length = 6.0;
+    s.streak.thickness = 0.15;
+    CHECK(make_glow_plan(s, src, false).streak.warp.smooth == 0.0f);
+    s.streak = StreakSettings{};
+    s.streak.enabled = true;
+    double prev = 1.0;
+    for (double r = 1.0; r <= 120.0; r += 0.5) {
+        s.radius = r;
+        const GlowPlan p = make_glow_plan(s, src, false);
+        const double k = p.streak.warp.smooth;
+        if (r <= 40.0) CHECK(k == 1.0);  // 階段が見えていた範囲
+        CHECK(k <= prev);
+        CHECK(prev - k < 0.1);  // 半径を動かしても飛ばない
+        CHECK(warp_reads(p.streak.warp) == p.streak.warp.taps * (k > 0.0 ? 4 : 1));
+        prev = k;
+        CHECK(p.main.warp.smooth == 0.0f);
+    }
+    CHECK(prev == 0.0);
+    // 筋以外 (縦横比・光条) は変えない
+    s.radius = 8.0;
+    s.aspect = 2.0;
+    s.rays.enabled = true;
+    const GlowPlan p = make_glow_plan(s, src, false);
+    CHECK(p.main.warp.smooth == 0.0f);
+    for (const auto& r : p.rays) CHECK(r.warp.smooth == 0.0f);
+}
+
+TEST_CASE("なめらかに作る筋の余白: 光が切れないだけ広げる。それ以外は今までと同じ (1.8.1)") {
+    GlowSettings s;
+    s.streak.enabled = true;
+    const Size src{300, 300};
+    const auto margin = [&](double r, double strength) {
+        s.radius = r;
+        s.streak.gain = std::exp2(strength);
+        return make_glow_plan(s, src, true).margin;
+    };
+    // 半径 100 (初期値) では強さによらず今までと同じ (半径 × 長さ 3 × 2)
+    for (const double st : {-10.0, 0.0, 3.0, 10.0}) CHECK(margin(100.0, st) == 600);
+    // 小さい半径: 強いほど広く、今までより狭くはならない。読む範囲 (6 画素 × 約 30px) より広くもしない
+    for (const double r : {1.0, 8.0, 15.0, 25.0}) {
+        int prev = 0;
+        for (double st = -10.0; st <= 10.0; st += 0.5) {
+            const int m = margin(r, st);
+            CHECK(m >= static_cast<int>(std::ceil(r * 6.0)));
+            CHECK(m >= prev);
+            CHECK(m <= std::max(static_cast<int>(std::ceil(r * 6.0)), r < 25.0 ? 192 : 384));
+            prev = m;
+        }
+    }
+    CHECK(margin(15.0, 10.0) >= 150);  // 強さ 10 で縦に切れていた (今までは 90)
+    CHECK(margin(8.0, -10.0) == 48);
+    // 半径を動かしても余白が大きく飛ばない
+    int prev = margin(1.0, 3.0);
+    for (double r = 1.5; r <= 120.0; r += 0.5) {
+        const int m = margin(r, 3.0);
+        CHECK(std::abs(m - prev) <= 64);  // 次の段が入るところ (半径 25・50) で少し大きく変わる
+        prev = m;
+    }
+    // 広げる量・広げない設定・筋なしには従う
+    s.radius = 8.0;
+    s.streak.gain = 1024.0;
+    s.expand_amount = 0.5;
+    CHECK(make_glow_plan(s, src, true).margin <= 96);
+    s.expand_amount = 1.0;
+    CHECK(make_glow_plan(s, src, false).margin == 0);
+    s.streak.enabled = false;
+    CHECK(make_glow_plan(s, src, true).margin == 16);
+    s.streak.enabled = true;
+    s.streak.gain = std::numeric_limits<double>::quiet_NaN();
+    CHECK(make_glow_plan(s, src, true).margin >= 48);
 }

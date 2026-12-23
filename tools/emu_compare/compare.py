@@ -86,3 +86,13 @@ if __name__ == '__main__':
     pa, pb, ea, eb, la, lb = P.run({})
     d = diff_frames(pa, pb, ea, eb)
     print('\n'.join(d) if d else 'default: identical')
+
+
+def streak_smooth(settings, defaults):
+    """1.8.1 で筋をなめらかに作る場面か (core の streak_smoothness > 0)。1.8.0 以前と比べるとき、違ってよい場面を分ける"""
+    v = lambda k: float(settings.get(k, defaults[k]))
+    r = v('半径') * min(max(v('筋::長さ'), 0.0), 20.0)
+    if not v('筋::有効') or r <= 0: return False
+    ky = 2.0 ** (-1.0 - 6.0 * (1.0 - min(max(v('筋::太さ'), 0.0), 1.0)))
+    s0 = (1.0, 1.25, 1.7)[int(v('品質::ぼかし'))]
+    return r * ky * 0.5 / s0 < 2.0 ** 1.4

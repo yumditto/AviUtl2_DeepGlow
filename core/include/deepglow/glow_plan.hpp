@@ -46,6 +46,9 @@ struct BlurKernel {
     float bk1[4] = {0, 0, 0, 0};
 };
 BlurKernel blur_kernel(double sigma, int taps);
+// 縮める・拡大するときの重みを 3 次 B スプラインへ k (0〜1) だけ寄せたときの、ぼかしの重み (1.8.1)。
+// 箱 (1/12) + 線形補間 (1/6) → B スプライン 2 回 (1/3 + 1/3) で増える分散 k × 5/12 を引いて、全体の広がりを同じにする
+BlurKernel smooth_blur_kernel(double sigma, int taps, double k);
 // blur_tex (シェーダ) が書く画素から何 px 離れた画素まで読むか (組の位置 + 線形補間の 1 + 余裕 1)。S16
 int blur_reach(const BlurKernel& k);
 // 光の元 (キャンバスの段 0) を、0 でない範囲から何 px 外まで書いておけばよいか (S16)。
@@ -68,6 +71,11 @@ inline constexpr double kRayGain = 0.15;    // 光条: 1 段あたり (強さ 0 
 inline constexpr int kMaxRayLines = 6;      // 光条の線 (2 本で 1 本の線) の最大数 = 12 本
 inline constexpr double kRayThinMin = 3.0;    // 光条の太さ 1 のとき 1:2^3
 inline constexpr double kRayThinStops = 2.0;  // 光条の太さ 0 で、さらに 2^2 細く (1:32)
+// 筋をなめらかに作る範囲 (1.8.1)。実数の段数がこれ以下なら全部、kStreakSmoothEnd 以上なら使わない (今までどおり)
+inline constexpr double kStreakSmoothFull = 2.0;
+inline constexpr double kStreakSmoothEnd = 2.4;  // プリセットの「アナモルフィック」(2.485) は今までどおり
+// なめらかに作る筋が余白で切れてよい明るさ (リニア。sRGB で 2/255 くらい)
+inline constexpr double kStreakCutLight = 5e-4;
 inline constexpr int kFuseMinLevels = 4;    // 段 0 を合成で作るのは段がこれ以上のとき (S14)
 
 struct StreakSettings {
@@ -75,6 +83,7 @@ struct StreakSettings {
     double length = 3.0;     // 長さ (半径の何倍か)
     double thickness = 0.35; // 太さ 0〜1
     double angle_deg = 0.0;  // 向き (0 = 横)
+    double gain = 1.0;       // 強さと露出の倍率 (余白を決めるためだけに使う。1.8.1)
 };
 
 // 光条 (S10): 明るい点から 本数 / 2 本の線を、角度を等分にずらして重ねる
@@ -147,10 +156,17 @@ struct Warp {
     float origin[2] = {0, 0};     // キャンバス中心が来る作業空間の位置 (px)
     int taps = 1;                 // 作業空間の 1 画素あたり、キャンバスの段 0 を読む回数
     float step[2] = {0, 0};       // 読む間隔 (キャンバスの px)
+    // なめらかさ k (1.8.1)。作業空間の 1 画素はキャンバスの taps px 分もあるので、段が少なく強い筋では縁が階段に見える。
+    // k > 0 なら、縮めるときの重みと拡大の補間を、箱・線形補間から 3 次 B スプラインへ k の割合だけ寄せる
+    // (読む範囲は 4 画素分)。広がった分は段 0 のぼかし (GlowLayer::kernel_x) を細くして戻す。0 なら今までと同じ
+    float smooth = 0.0f;
 };
 
+// cs_warp が作業空間の 1 画素で実際に読む回数 (なめらかにするときは 4 画素分)
+int warp_reads(const Warp& w);
+
 // S16: 段 0 を cs_warp で作る層で、キャンバスの範囲 r (この外は光の元が 0) から、作業空間の段 0 で
-// 0 でないかもしれない範囲。cs_warp は作業空間の画素から B でキャンバスへ写し、step 間隔で taps 回読むので、
+// 0 でないかもしれない範囲。cs_warp は作業空間の画素から B でキャンバスへ写し、step 間隔で warp_reads 回読むので、
 // r を読む線の長さの半分 + 2px 広げ、A で作業空間へ写した 4 隅を囲む (+ 余裕)
 PixelRect warp_rect(PixelRect r, const Warp& w, Size canvas, Size level0);
 
@@ -169,6 +185,7 @@ struct GlowLayer {
     double target = 0.0;
     std::array<double, 3> channel_target{0.0, 0.0, 0.0};
     int by_size = 0;
+    BlurKernel kernel_x;         // 段 0 の横 (縮めた向き) のぼかし。warp.smooth > 0 のときだけ使う (1.8.1)
     bool empty() const { return weights_rgb.empty(); }
     int levels() const { return static_cast<int>(weights_rgb.size()); }
 };

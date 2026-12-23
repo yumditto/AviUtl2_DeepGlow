@@ -11,7 +11,7 @@ PIXELS_PNG=dir を付けると、違った場面の 2 枚と差 (10 倍) を PNG
 import os, sys, json, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
-from compare import Pair
+from compare import Pair, streak_smooth
 import replay
 
 P = Pair(); A = P.a
@@ -85,6 +85,9 @@ elif mode in ('random', 'host'):
                                         'index': rng.randint(0, 3)}))
 
 png = os.environ.get('PIXELS_PNG')
+if os.environ.get('SMOOTH_STREAK'):  # 1.8.1 で筋をなめらかに作る場面は違ってよいので除く
+    n_all = len(cases); cases = [c for c in cases if not streak_smooth(c[1], A.defaults)]
+    print(f'筋をなめらかに作る {n_all - len(cases)} 場面を除く')
 bad = 0; worst = 0.0; skipped = 0
 for name, s, kw in cases:
     try:

@@ -75,11 +75,16 @@ elif mode == 'random':
             s[k] = rng.choice(values(k))
         w = rng.choice([64, 640, 1280, 1920, 333, 1001]); h = rng.choice([64, 360, 720, 1080, 77, 501])
         cases.append((f'rand{n}', s, {'w': w, 'h': h, 'is_filter': rng.random() < 0.3, 'time': rng.uniform(0, 30), 'index': rng.randint(0, 5)}))
-bad = 0
+# 1.8.1 で筋をなめらかに作る場面は違ってよい (SMOOTH_STREAK=1 のとき)。数だけ分けて数える
+SPLIT = bool(os.environ.get('SMOOTH_STREAK'))
+bad = 0; smooth = smooth_diff = 0
 for name, s, kw in cases:
     d = run_case(name, s, **kw)
+    if SPLIT and streak_smooth(s, A.defaults):
+        smooth += 1; smooth_diff += bool(d) and not d[0].startswith('CRASH')
+        if not (d and d[0].startswith('CRASH')): continue
     if d:
         bad += 1
         print('##', name, json.dumps(s, ensure_ascii=False) if mode in ('random', 'host') else '', kw if kw else '')
         for l in d[:6]: print('   ', l[:300])
-print(f'{bad}/{len(cases)} cases differ')
+print(f'{bad}/{len(cases) - smooth} cases differ' + (f' (ほかに筋をなめらかに作る場面 {smooth}、うち違うもの {smooth_diff})' if SPLIT else ''))
