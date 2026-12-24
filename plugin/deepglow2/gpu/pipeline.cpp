@@ -1227,8 +1227,8 @@ bool Pipeline::read_cells(ID3D11Texture2D* src, const PixelRect& area, int f, Si
         if (FAILED(hr)) return error = hr_text(L"CreateTexture2D(絞りの形の読み取り)", hr), false;
     }
     pool_.begin_frame(0);
-    PoolTexture* small = pool_.acquire(kIrisMaskSize, kIrisMaskSize, kWorkFormat, error);
-    if (!small) return false;
+    PoolTexture* cells = pool_.acquire(kIrisMaskSize, kIrisMaskSize, kWorkFormat, error);
+    if (!cells) return false;
     IrisConstants c{};
     c.fft[0] = f;
     c.area[0] = size.width;
@@ -1241,12 +1241,12 @@ bool Pipeline::read_cells(ID3D11Texture2D* src, const PixelRect& area, int f, Si
     device_->GetImmediateContext(&ctx);
     {
         StateGuard guard(ctx.Get(), own_state_.Get());
-        run_iris_shader(ctx.Get(), cb_iris_.Get(), lin_border_.Get(), cs_iris_reduce_.Get(), c, srv.Get(), nullptr, small->uav.Get(),
+        run_iris_shader(ctx.Get(), cb_iris_.Get(), lin_border_.Get(), cs_iris_reduce_.Get(), c, srv.Get(), nullptr, cells->uav.Get(),
                         nullptr, dispatch_count(size.width, kGroup), dispatch_count(size.height, kGroup));
     }
     const D3D11_BOX box{0, 0, 0, static_cast<UINT>(size.width), static_cast<UINT>(size.height), 1};
-    ctx->CopySubresourceRegion(cells_staging_.Get(), 0, 0, 0, 0, small->tex.Get(), 0, &box);
-    TexturePool::release(small);
+    ctx->CopySubresourceRegion(cells_staging_.Get(), 0, 0, 0, 0, cells->tex.Get(), 0, &box);
+    TexturePool::release(cells);
     D3D11_MAPPED_SUBRESOURCE m{};
     const HRESULT hr = ctx->Map(cells_staging_.Get(), 0, D3D11_MAP_READ, 0, &m);
     if (FAILED(hr)) return error = hr_text(L"Map(絞りの形の読み取り)", hr), false;
