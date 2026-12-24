@@ -25,17 +25,19 @@ double sum(const std::vector<float>& w) {
 TEST_CASE("glow_plan: 半径 0 は光なし・余白なし") {
     const auto p = make_glow_plan(gs(0.0, 2.0), {300, 100}, true);
     CHECK(p.main.weights.empty());
-    CHECK(p.margin == 0);
+    CHECK((p.margin == Margin{0, 0}));
     CHECK((p.canvas == Size{300, 100}));
 }
 
-TEST_CASE("glow_plan: 余白は半径 × 2、フィルタオブジェクトは付けない") {
+TEST_CASE("glow_plan: 余白の基準は半径 × 2、フィルタオブジェクトは付けない") {
     const auto p = make_glow_plan(gs(100.0, 2.0), {300, 100}, true);
-    CHECK(p.margin == 200);
-    CHECK((p.canvas == Size{700, 500}));
+    CHECK(p.base_margin == 200);
+    CHECK((p.base_canvas == Size{700, 500}));
+    CHECK((p.canvas == expanded_size({300, 100}, p.margin)));
     const auto f = make_glow_plan(gs(100.0, 2.0), {1920, 1080}, false);
-    CHECK(f.margin == 0);
+    CHECK((f.margin == Margin{0, 0}));
     CHECK((f.canvas == Size{1920, 1080}));
+    CHECK((f.base_canvas == Size{1920, 1080}));
 }
 
 TEST_CASE("glow_plan: 段数は最後の段の σ が半径/2 に届く数") {
@@ -94,7 +96,7 @@ bool is_multiple(int v, int a) { return a > 0 && v % a == 0; }
 TEST_CASE("glow_plan: 縦横比 1 は写すだけ (変換なし)、作業空間 = キャンバスを偶数に揃えた大きさ (1.4.0 と同じ)") {
     auto s = settings(100.0);
     s.angle_deg = 37.0;  // 均等なら角度は関係ない
-    const auto p = make_glow_plan(s, {301, 101}, true);  // キャンバス 701x501
+    const auto p = make_glow_plan(s, {701, 501}, false);
     CHECK(!p.main.warp.stretched);
     CHECK((p.main.warp.work == Size{702, 502}));
     CHECK(near(p.main.warp.origin[0], 350.5) && near(p.main.warp.origin[1], 250.5));
@@ -155,9 +157,9 @@ TEST_CASE("glow_plan: 光条の太さ 0 / 0.5 / 1 で 1:32 / 1:16 / 1:8 (1.4.0 �
 TEST_CASE("glow_plan: 広げる量で余白が減る (S8)") {
     auto s = settings(100.0);
     s.expand_amount = 0.5;
-    CHECK(make_glow_plan(s, {300, 100}, true).margin == 100);
+    CHECK(make_glow_plan(s, {300, 100}, true).base_margin == 100);
     s.expand_amount = 0.0;
-    CHECK(make_glow_plan(s, {300, 100}, true).margin == 0);
+    CHECK((make_glow_plan(s, {300, 100}, true).margin == Margin{0, 0}));
 }
 
 TEST_CASE("glow_plan: 光条は 本数/2 本の線、短い方 0 で 1 本おきを作らない (S10)") {
@@ -175,7 +177,7 @@ TEST_CASE("glow_plan: 光条は 本数/2 本の線、短い方 0 で 1 本おき
     CHECK(make_glow_plan(s, {400, 300}, true).rays.size() == 6);
     // 余白は光条の長さに合わせて広がる
     s.rays.length = 4.0;
-    CHECK(make_glow_plan(s, {400, 300}, true).margin == 400);
+    CHECK(make_glow_plan(s, {400, 300}, true).base_margin == 400);
     s.rays.enabled = false;
     CHECK(make_glow_plan(s, {400, 300}, true).rays.empty());
 }
@@ -234,7 +236,7 @@ TEST_CASE("glow_plan: 縦横比の効きは 0 / 2 で 1:8 まで") {
 TEST_CASE("glow_plan: 縦横比 2 は横を 1/8 に縮めた作業空間、光の幅は半径の 1/8 残る") {
     auto s = settings(100.0);
     s.aspect = 2.0;
-    const auto p = make_glow_plan(s, {300, 100}, true);  // キャンバス 700x500
+    const auto p = make_glow_plan(s, {700, 500}, false);
     CHECK(p.main.warp.stretched);
     const int align = 1 << (static_cast<int>(p.main.weights.size()) - 1);
     CHECK(p.main.warp.work.width >= 88 && p.main.warp.work.width < 88 + std::max(align, 2));  // 700/8 = 87.5
@@ -261,7 +263,7 @@ TEST_CASE("glow_plan: 角度 90 で縮める軸が縦になる") {
     auto s = settings(100.0);
     s.aspect = 2.0;
     s.angle_deg = 90.0;
-    const auto p = make_glow_plan(s, {300, 100}, true);  // キャンバス 700x500
+    const auto p = make_glow_plan(s, {700, 500}, false);
     // 作業空間は回した向き: 作業空間の x = キャンバスの縦 (縮める)、y = キャンバスの横
     CHECK(p.main.warp.work.width >= 63 && p.main.warp.work.width <= 70);  // 500/8 = 62.5
     CHECK(p.main.warp.work.height >= 700);
@@ -313,7 +315,7 @@ TEST_CASE("glow_plan: 画像を広げない設定では余白 0") {
     auto s = settings(100.0);
     s.expand = false;
     const auto p = make_glow_plan(s, {300, 100}, true);
-    CHECK(p.margin == 0);
+    CHECK((p.margin == Margin{0, 0}));
     CHECK((p.canvas == Size{300, 100}));
 }
 
@@ -333,7 +335,7 @@ TEST_CASE("glow_plan: 筋は無効なら空、有効なら細長い作業空間"
     CHECK(!p.streak.empty());
     CHECK(p.streak.warp.stretched);
     CHECK(p.streak.warp.taps == kMaxWarpTaps);
-    CHECK(p.margin == 600);  // 長さ 300 × 2
+    CHECK(p.base_margin == 600);  // 長さ 300 × 2
     CHECK(p.streak.warp.work.width < p.canvas.width / 64);
     s.streak.thickness = 1.0;  // 1:2
     CHECK(make_glow_plan(s, {300, 100}, true).streak.warp.taps == 2);
@@ -487,14 +489,14 @@ TEST_CASE("筋をなめらかに作るのは段が少ないときだけ (1.8.1)"
     for (const auto& r : p.rays) CHECK(r.warp.smooth == 0.0f);
 }
 
-TEST_CASE("なめらかに作る筋の余白: 光が切れないだけ広げる。それ以外は今までと同じ (1.8.1)") {
+TEST_CASE("なめらかに作る筋の余白の基準: 光が切れないだけ広げる。それ以外は今までと同じ (1.8.1)") {
     GlowSettings s;
     s.streak.enabled = true;
     const Size src{300, 300};
     const auto margin = [&](double r, double strength) {
         s.radius = r;
         s.streak.gain = std::exp2(strength);
-        return make_glow_plan(s, src, true).margin;
+        return make_glow_plan(s, src, true).base_margin;
     };
     // 半径 100 (初期値) では強さによらず今までと同じ (半径 × 長さ 3 × 2)
     for (const double st : {-10.0, 0.0, 3.0, 10.0}) CHECK(margin(100.0, st) == 600);
@@ -522,12 +524,12 @@ TEST_CASE("なめらかに作る筋の余白: 光が切れないだけ広げる�
     s.radius = 8.0;
     s.streak.gain = 1024.0;
     s.expand_amount = 0.5;
-    CHECK(make_glow_plan(s, src, true).margin <= 96);
+    CHECK(make_glow_plan(s, src, true).base_margin <= 96);
     s.expand_amount = 1.0;
-    CHECK(make_glow_plan(s, src, false).margin == 0);
+    CHECK((make_glow_plan(s, src, false).margin == Margin{0, 0}));
     s.streak.enabled = false;
-    CHECK(make_glow_plan(s, src, true).margin == 16);
+    CHECK(make_glow_plan(s, src, true).base_margin == 16);
     s.streak.enabled = true;
     s.streak.gain = std::numeric_limits<double>::quiet_NaN();
-    CHECK(make_glow_plan(s, src, true).margin >= 48);
+    CHECK(make_glow_plan(s, src, true).base_margin >= 48);
 }

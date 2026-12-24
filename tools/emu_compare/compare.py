@@ -1,4 +1,4 @@
-import os, sys, struct, json, math, random
+import os, re, sys, struct, json, math, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from emu_d3d import Emu
 
@@ -64,7 +64,9 @@ NEW_ITEMS = set(filter(None, os.environ.get('LUMINA_NEW_ITEMS', '').split(',')))
 def norm_log(line):
     # 1.5.0 の診断のログは末尾に絞りの計画が付く。絞りを使っていなければ消して比べる
     # 1.7.0 で名前を変えた (ログの頭 [LuminousGlow])。名前は問わずに比べる
+    # 1.8.2 で余白が左右・上下別になった。余白の大きさは pixels.py で見るので、ログでは比べない
     if not isinstance(line, str): return line
+    line = re.sub(r'余白=.*? → \d+x\d+', '余白', line)
     return line.replace(' | 絞り: 段=-1 FFT=0x0 帯=0', '').replace('[LuminousGlow] ', '[Lumina Glow] ').replace(
         'LuminousGlow for AviUtl2', 'Lumina Glow for AviUtl2')
 

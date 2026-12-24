@@ -46,13 +46,26 @@ bool read_whole_file(const std::wstring& path, std::string& out) {
     return ok;
 }
 
-bool write_whole_file(const std::wstring& path, const std::string& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+namespace {
+enum class Wrote { Ok, Failed, NotOpened };
+// create: CREATE_NEW (あれば開けない) / CREATE_ALWAYS (あれば空にして上書き)
+Wrote write_file(const std::wstring& path, const std::string& data, DWORD create) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, create, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return Wrote::NotOpened;
     DWORD put = 0;
     const bool ok = WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &put, nullptr) && put == data.size();
-    CloseHandle(h);
-    return ok;
+    return CloseHandle(h) && ok ? Wrote::Ok : Wrote::Failed;
+}
+}  // namespace
+
+bool write_whole_file(const std::wstring& path, const std::string& data) {
+    // 直接上書きすると、途中で失敗したとき (容量不足など) に前のプリセットまで失う。隣に全部書けてから、名前を置き換える
+    const std::wstring temp = path + L".tmp";
+    const Wrote r = write_file(temp, data, CREATE_NEW);
+    if (r == Wrote::Ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    if (r != Wrote::NotOpened) DeleteFileW(temp.c_str());
+    if (r == Wrote::Failed) return false;
+    return write_file(path, data, CREATE_ALWAYS) == Wrote::Ok;  // 隣に作れない・名前を置き換えられない所では、直接書く
 }
 
 bool file_stamp(const std::wstring& path, std::uint64_t& time, std::uint64_t& size) {
@@ -120,6 +133,12 @@ bool run_after_current(void (*fn)()) {
     g_after_timer = SetTimer(nullptr, 0, 0, after_timer);
     if (!g_after_timer) g_after = nullptr;
     return g_after_timer != 0;
+}
+
+void cancel_after_current() {
+    if (g_after_timer) KillTimer(nullptr, g_after_timer);
+    g_after_timer = 0;
+    g_after = nullptr;
 }
 
 }  // namespace deepglow::win

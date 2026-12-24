@@ -22,7 +22,7 @@ public:
 
     GuardMode mode() const { return mode_; }
 
-    static constexpr UINT kSrvSlots = 6;
+    static constexpr UINT kSrvSlots = 14;  // t0〜t13 (Pipeline が使う数。足りないと本体の画像が外れたままになる。1.8.2)
     static constexpr UINT kUavSlots = 2;
 
 private:

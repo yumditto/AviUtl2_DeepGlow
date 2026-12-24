@@ -108,3 +108,25 @@ TEST_CASE("shine_passes: 全体で 1 / (1 - 長さ) まで伸びる") {
     const auto z = shine_passes(0.0, 2.0);
     CHECK(z[0].step == 0.0f);
 }
+
+TEST_CASE("shine_axis: 余白が変わっても、元画像に対する画素の位置は同じ (1.8.2)") {
+    for (const int div : {2, 4}) {
+        for (const int base : {1, 3, 64, 97, 133, 146, 1920, 1921}) {
+            const auto b = shine_axis(base, base, div);
+            CHECK(b.size == (base + div - 1) / div && b.origin == 0.0);  // 余白が同じなら 1.8.1 と同じ並び
+            CHECK(static_cast<float>(b.size * b.pitch) == static_cast<float>(base));
+            for (int grow = -64; grow <= 160; grow += 16) {
+                const int canvas = base + 2 * grow;
+                if (canvas <= 0) continue;
+                const auto a = shine_axis(canvas, base, div);
+                CHECK(a.pitch == b.pitch && a.origin <= 0.0 && a.origin > -a.pitch);
+                // 画素 k の中心 (base のキャンバスでの位置) が、base の並びのどれかの画素の中心
+                const double k = (0.5 * a.pitch + a.origin - grow) / b.pitch - 0.5;
+                CHECK(near(k, std::round(k), 1e-6));
+                // キャンバスをちょうど覆う
+                CHECK(a.origin + a.size * a.pitch >= canvas - 1e-6 && a.origin + (a.size - 1) * a.pitch < canvas);
+            }
+        }
+    }
+    CHECK(shine_axis(0, 0, 0).size == 1);
+}

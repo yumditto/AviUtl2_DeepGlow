@@ -289,7 +289,8 @@ void cs_iris_output(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID) {
     float scale = 1.0 / ((float)ir_fft.x * (float)ir_fft.y);
     for (uint x2 = gt.x; x2 < (uint)ir_area.x; x2 += 256u) {
         float4 v = ir_buf[x2] * scale;
-        float3 c = max(float3(v.x, v.y, v.z), float3(0.0, 0.0, 0.0));  // 光は負にならない (計算の誤差を切る)
+        // 光は負にならない (計算の誤差を切る)。上は R16G16B16A16_FLOAT に入る値まで (1.8.2。超えると Inf になって周りに広がる)
+        float3 c = clamp(float3(v.x, v.y, v.z), float3(0.0, 0.0, 0.0), float3(65504.0, 65504.0, 65504.0));
         out0[uint2(x2, gid.x)] = float4(c, 0.0);
         if ((ir_flags.x & 1) != 0) out1[uint2(x2, gid.x)] = float4(c * ir_wide.rgb, 0.0);
     }

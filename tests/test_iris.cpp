@@ -192,10 +192,10 @@ TEST_CASE("iris: 段 j は FFT に入るいちばん細かい段。外に光が�
 
 TEST_CASE("iris: 余白は三角形のように角が遠い形だけ広げる") {
     const auto hex = make_glow_plan(iris_settings(100.0, 6), {300, 100}, true);
-    CHECK(hex.margin == 200);  // 指数と同じ (√2 × 1.10 < 2)
+    CHECK(hex.base_margin == 200);  // 指数と同じ (√2 × 1.10 < 2)
     const auto tri = make_glow_plan(iris_settings(100.0, 3), {300, 100}, true);
-    CHECK(tri.margin == static_cast<int>(std::ceil(100.0 * iris_reach({3, 0.0, 0.0}))));
-    CHECK(tri.margin > 200);
+    CHECK(tri.base_margin == static_cast<int>(std::ceil(100.0 * iris_reach({3, 0.0, 0.0}))));
+    CHECK(tri.base_margin > 200);
 }
 
 TEST_CASE("iris: 広い光 (レンズダート) の割合") {

@@ -3,6 +3,7 @@
 // 計算は core の iris_shape。本体の画像 (GPU) を CPU に読む所だけ Pipeline::read_image を使う
 #include <windows.h>
 #include <d3d11.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include <functional>
@@ -22,7 +23,7 @@ struct IrisImage {
 class IrisImageCache {
 public:
     // 本体に画像ファイルを読ませて、本体の画像を返す。読めなければ null と note
-    using Fetch = std::function<ID3D11Texture2D*(const std::wstring& path, std::wstring& note)>;
+    using Fetch = std::function<Microsoft::WRL::ComPtr<ID3D11Texture2D>(const std::wstring& path, std::wstring& note)>;
     // path の画像の形 (丸み 0〜1)。使えなければ shape = null で note に理由
     IrisImage get(const std::wstring& path, double roundness, const Fetch& fetch, std::wstring& note);
 

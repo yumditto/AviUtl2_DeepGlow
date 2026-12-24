@@ -23,6 +23,14 @@ Size even_size(Size s);
 // 余白 margin を上下左右に付けた大きさ
 Size expanded_size(Size src, int margin);
 
+// オブジェクトの画像の周りに付ける余白 (px)。左右に x ずつ、上下に y ずつ (1.8.2。1.8.1 までは上下左右同じ)
+struct Margin {
+    int x = 0;
+    int y = 0;
+    friend bool operator==(const Margin&, const Margin&) = default;
+};
+Size expanded_size(Size src, Margin margin);
+
 // 求めた余白を、広げた後の大きさが max_size を超えないように丸める (0 以上)
 int clamp_margin(int requested, Size src, int max_size = kMaxTextureSize);
 

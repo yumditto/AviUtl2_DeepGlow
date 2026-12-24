@@ -2,7 +2,7 @@
 // 本体の D3D11 デバイスを借りて、グローのコンピュートシェーダのパスを順に実行する部分。
 //
 // 1 フレームの流れ (本体の set_image_data をはさむので 2 回に分ける):
-//   prepare(src) : 本体の画像を読み、base (余白付きの元画像) と光の層 (グロー・筋・光条・光芒) を作る。
+//   prepare(src) : 本体の画像を読み、base (元画像の写し) と光の層 (グロー・筋・光条・光芒) を作る。
 //                  set_image_data で本体の画像が作り直される前に呼ぶ
 //   present(dst) : base + 光を書き込み先 (広げた後の本体の画像、またはフレームバッファ) に書く
 // どちらも本体の状態を StateGuard で退避・復元する。作業用テクスチャは TexturePool で使い回す
@@ -41,6 +41,7 @@ struct TwinkleCommon {
     float cell = 64.0f;  // px
     float seed = 0.0f;
     float time = 0.0f;   // 秒
+    float shift_x = 0.0f, shift_y = 0.0f;  // 模様の位置を決めるときにキャンバスの px へ足すずれ (1.8.2)
 };
 
 // 位置マスク (S10): シェーダに渡す形。on_source = 光の元に掛ける (無ければ出た光)
@@ -87,6 +88,7 @@ struct GlowPassParams {
     // 画像の形の絞り (1.8.0)。plan.iris.image のとき使う。id が同じなら中身も同じ (GPU へ送り直さない)
     const IrisShape* iris_shape = nullptr;
     std::uint64_t iris_shape_id = 0;
+    bool wide = false;            // 広い光も作るか (レンズダートを使うとき。1.8.2)
     bool measure = false;         // GPU 時間を測るか
     std::uint64_t owner = 0;      // 作業用テクスチャの持ち主 (deepglow::pool_owner_key。S17)
 };
@@ -129,6 +131,7 @@ struct CompositeParams {
 class Pipeline {
 public:
     bool prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error);
+    // 成功しても error に文が入ることがある (レンズダートの画像を読めず、ダートなしで描いたとき)
     bool present(ID3D11Texture2D* dst, const CompositeParams& params, std::wstring& error);
 
     GuardMode guard_mode() const { return guard_mode_; }
@@ -145,12 +148,16 @@ public:
 
     // 持っている D3D のオブジェクトをすべて手放す (プラグインの終了時)
     void release() { *this = Pipeline{}; }
+    // 処理が途中で失敗したとき: 作りかけのものと作業用テクスチャを手放す (次のフレームは初めから。1.8.2)
+    void abandon();
 
     // 処理は続けられたが、ログに残したいこと (絞りのシェーダを作れず指数で代わりに描いた、など。1.5.0)
     const std::wstring& notice() const { return notice_; }
 
 private:
     bool ensure_device(ID3D11Device* device, std::wstring& error);
+    bool prepare_layers(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error);
+    bool composite(ID3D11Texture2D* dst, const CompositeParams& params, std::wstring& error);
     struct Pass;
     struct LayerRun;
     void dispatch(ID3D11DeviceContext* ctx, const Pass& pass);
@@ -167,6 +174,8 @@ private:
     bool make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what, std::wstring& error);
 
     ComPtr<ID3D11Device> device_;
+    bool ready_ = false;          // device_ で使うものが全部そろった
+    std::wstring device_error_;   // そろえられなかった理由 (同じデバイスでは作り直さない。シェーダの作り直しは重い。1.8.2)
     ComPtr<ID3DDeviceContextState> own_state_;
     ComPtr<ID3D11ComputeShader> cs_prefilter_, cs_down_, cs_warp_, cs_upcombine_, cs_shine_, cs_composite_;
     ComPtr<ID3D11Buffer> cb_;
@@ -198,18 +207,18 @@ private:
     ColorSpace cs_;
     TwinkleCommon twinkle_;
     float shine_cx_ = 0.0f, shine_cy_ = 0.0f;
-    PoolTexture* base_ = nullptr;    // 余白付きの元画像 (入力の値の乗算済みα)
+    PoolTexture* base_ = nullptr;    // 元画像の写し (入力の値の乗算済みα。大きさは元画像と同じ)
     PoolTexture* canvas0_ = nullptr; // キャンバスの段 0 (光の元。計算のリニア)
     PoolTexture* glow_ = nullptr;    // 丸いグロー (top 段。段 0 を合成で作るときは段 1 の足し上げ)
     int glow_level_ = 0;             // glow_ の段
     PixelRect src_rect_;                  // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲
     PixelRect fuse_act_;                  // S16: 合成で段 0 を作るときに、段 0 のぼかしを読む範囲
-    PixelRect write_rect_;                // S16: 前処理が書く範囲 (外は誰も読まない)
     PoolTexture* streak_ = nullptr;  // 筋
     PoolTexture* wide_ = nullptr;    // 広い光 (外側の段だけを足し上げたもの)。レンズダートで使う
     int wide_level_ = 0;
     std::vector<PoolTexture*> rays_; // 光条の線 (S10)
     PoolTexture* shine_ = nullptr;   // 光芒 (S13)
+    ShineAxis shine_w_, shine_h_;    // 光芒の画像の横・縦の並び (1.8.2)
     bool prepared_ = false;
 };
 

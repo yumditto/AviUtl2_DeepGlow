@@ -26,7 +26,7 @@ IrisImage IrisImageCache::get(const std::wstring& path, double roundness, const 
     auto src = std::find_if(sources_.begin(), sources_.end(),
                             [&](const Source& s) { return s.path == path && s.time == time && s.size == size; });
     if (src == sources_.end()) {
-        ID3D11Texture2D* tex = fetch(path, note);
+        const auto tex = fetch(path, note);
         if (!tex) return {};
         Source s;
         s.path = path;
@@ -34,7 +34,7 @@ IrisImage IrisImageCache::get(const std::wstring& path, double roundness, const 
         s.size = size;
         s.id = ++next_id_;
         const auto use = [&](int w, int h, const Pipeline::RowReader& row) { s.polar = iris_polar(iris_mask_from_image(w, h, row)); };
-        if (!pipeline().read_image(tex, use, note)) return {};
+        if (!pipeline().read_image(tex.Get(), use, note)) return {};
         std::erase_if(sources_, [&](const Source& o) { return o.path == path; });  // 前の中身
         make_room(sources_);
         sources_.push_back(std::move(s));

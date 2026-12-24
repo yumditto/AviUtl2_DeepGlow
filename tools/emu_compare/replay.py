@@ -76,17 +76,21 @@ def compile_spirv(hlsl: bytes, entries=ENTRIES):
     d = os.path.join(CACHE, key)
     os.makedirs(d, exist_ok=True)
     src = os.path.join(d, 'glow.hlsl')
+    # 同時に何本も動かしたとき、書きかけのファイルを別の 1 本が読まないように、自分だけの名前で書いてから置き換える
+    mine = f'.{os.getpid()}'
     if not os.path.exists(src):
-        open(src, 'wb').write(hlsl)
+        with open(src + mine, 'wb') as f: f.write(hlsl)
+        os.replace(src + mine, src)
     out = {}
     for e in entries:
         spv = os.path.join(d, e + '.spv')
         if not os.path.exists(spv):
             r = subprocess.run(['glslangValidator', '-D', '-V', '-S', 'comp', '-e', e, '--source-entrypoint', e, '--hlsl-offsets',
                                 '--nsf', '--stb', 'comp', str(B_T), '--ssb', 'comp', str(B_S), '--sib', 'comp', str(B_U),
-                                '--suavb', 'comp', str(B_U), '--sub', 'comp', str(B_B), '-o', spv, src], capture_output=True, text=True)
+                                '--suavb', 'comp', str(B_U), '--sub', 'comp', str(B_B), '-o', spv + mine, src], capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError(f'glslang {e}: {r.stdout}{r.stderr}')
+            os.replace(spv + mine, spv)
         out[e] = open(spv, 'rb').read()
     return out
 

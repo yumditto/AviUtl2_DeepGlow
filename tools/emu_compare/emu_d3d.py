@@ -273,7 +273,7 @@ class Emu:
             return 1
         def write_file():
             f = e.vfiles_open.get(e.arg(0))
-            if not f: return 0
+            if not f or getattr(e, 'write_fails', False): return 0
             data = bytes(e.mu.mem_read(e.arg(1), e.arg(2) & 0xffffffff))
             e.vfs[f[0]] = e.vfs[f[0]] + data; f[1] += len(data)
             if e.arg(3): e.w32(e.arg(3), len(data))
@@ -282,6 +282,10 @@ class Emu:
             e.vfiles_open.pop(e.arg(0), None); return 1
         def delete_file():
             return 1 if e.vfs.pop(e.wstr(e.arg(0)), None) is not None else 0
+        def move_file():  # 1.8.2: 隣に書いてから名前を置き換える (MOVEFILE_REPLACE_EXISTING = 1)
+            src, dst = e.wstr(e.arg(0)), e.wstr(e.arg(1))
+            if getattr(e, 'move_fails', False) or src not in e.vfs or (dst in e.vfs and not e.arg(2) & 1): return 0
+            e.vfs[dst] = e.vfs.pop(src); return 1
         def local_time():
             # SYSTEMTIME: 年, 月, 曜日, 日, 時, 分, 秒, ミリ秒
             e.mu.mem_write(e.arg(0), struct.pack('<8H', *getattr(e, 'now', (2026, 12, 6, 19, 16, 5, 9, 0))))
@@ -305,7 +309,7 @@ class Emu:
             'GetActiveWindow': lambda: 0x4242, 'IsWindow': lambda: 1,
             'SHGetKnownFolderPath': known_folder, 'CoTaskMemFree': lambda: 0, 'CreateDirectoryW': create_dir,
             'GetFileAttributesW': file_attr, 'GetFileAttributesExW': file_attr_ex, 'CreateFileW': create_file, 'GetFileSizeEx': file_size, 'ReadFile': read_file,
-            'WriteFile': write_file, 'DeleteFileW': delete_file, 'GetLocalTime': local_time,
+            'WriteFile': write_file, 'DeleteFileW': delete_file, 'MoveFileExW': move_file, 'GetLocalTime': local_time,
             'malloc': malloc_track, 'calloc': calloc, 'realloc': realloc, 'free': None, '_strdup': None,
             'memcpy': memcpy, 'memmove': memcpy, 'memset': memset, 'memcmp': memcmp, 'memchr': memchr,
             'strlen': strlen, 'wcslen': wcslen, 'strcmp': strcmp, 'strncmp': strncmp, 'wcscmp': wcscmp, 'strchr': strchr,
@@ -658,6 +662,7 @@ def _press(self, button_name, host_values, effect='Lumina Glow'):
         def setv():
             k = self.wstr(self.arg(2)); v = self.cstr(self.arg(3)).decode('utf-8', 'replace')
             self.btn_calls.append(('set', k, v))
+            if getattr(self, 'refuse_moving', False) and self.items[k][0] == 'track2' and ',' in v: return 0  # 動きの値を受け付けない本体
             if getattr(self, 'fail_left', 0) > 0 or k in getattr(self, 'fail_keys', ()):
                 self.fail_left = getattr(self, 'fail_left', 0) - 1
                 return 0
