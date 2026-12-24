@@ -259,3 +259,34 @@ TEST_CASE("iris: 輪郭のくっきり 0 は今までと同じ、上げると帯
         for (std::size_t c = 0; c < 3; ++c) CHECK(wk[c] == w0[c]);
     }
 }
+
+TEST_CASE("iris: 形だけの計画 (表示「絞りの形」。1.9.0) は、光の計画と同じ形になる") {
+    for (double reach : {0.0, 1.3}) {
+        IrisSettings s;
+        s.blades = 5;
+        s.roundness = 0.3;
+        s.rotation_deg = 40.0;
+        s.image_reach = reach;
+        GlowSettings g;
+        g.radius = 80.0;
+        g.mode = GlowMode::Iris;
+        g.iris = s;
+        const IrisPlan a = iris_form(s), b = make_glow_plan(g, {640, 360}, false).iris;
+        CHECK(!a.enabled && a.bands.empty() && b.enabled);
+        CHECK(a.image == b.image && a.phase == b.phase && a.sector == b.sector && a.apothem == b.apothem);
+        CHECK(a.shape_scale == b.shape_scale && a.roundness == b.roundness);
+    }
+}
+
+TEST_CASE("iris: 表示「絞りの形」の大きさは、形のいちばん遠い所が短い辺の 45%") {
+    // 形の半径 (シェーダの物差し): 中心からの距離 r × shape_scale / (その向きの輪郭) が iris_view_radius に届く所が縁
+    IrisSettings s;
+    s.blades = 6;
+    const IrisPlan hex = iris_form(s);
+    CHECK(near(iris_view_radius(hex, {640, 360}) / hex.shape_scale, 0.45 * 360, 1e-6));  // 6 角形の角 (輪郭 1.0)
+    CHECK(near(iris_view_radius(hex, {200, 900}) / hex.shape_scale, 0.45 * 200, 1e-6));
+    s.image_reach = 1.6;  // 画像の形: いちばん遠い所が、同じ面積の円の半径の 1.6 倍
+    const IrisPlan image = iris_form(s);
+    CHECK(near(iris_view_radius(image, {640, 360}) * 1.6, 0.45 * 360, 1e-4));
+    CHECK(iris_view_radius(hex, {1, 1}) >= 0.5 && iris_view_radius(image, {0, 0}) >= 0.5);  // 0 で割らない
+}

@@ -15,6 +15,8 @@
 //  (float の丸め方まで。式の順番を変えるときは emu_compare で確かめること)。
 //  1.8.2 は点検の版 (S25): 余白を「光が見えなくなる所まで」に縦横別で決め直した (core の margin.cpp) ほか、失敗したときの
 //  後始末と、同じ見た目での軽量化。1.8.1 とは絵の大きさが違うことがあるので、emu_compare は PIXELS_TOL=1 で比べる。
+//  1.9.0 は本家 Deep Glow 2 にあって無かったものを足した版 (S26): レイヤーの形の絞り、レンズダートの色・範囲・レイヤー、
+//  トーンマッピングの種類と強さ、確認用の表示、ソフトライト。どれも初期値では 1.8.2 と画素まで同じ (pixels.py で確認)。
 //----------------------------------------------------------------------------------
 #include <d3d11.h>
 
@@ -46,7 +48,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.8.2"
+#define DG_VERSION L"1.9.0"
 #define DG_LOG L"[LuminousGlow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -99,7 +101,7 @@ void button(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR it
 //  1.4.0 の配布物から取り出した名前・範囲・初期値・非表示条件と同じ。グループの並びは 1.4.5 で変えた (items の上の注記)。
 //  「キー::表示名」と書くと画面には表示名だけが出る (S12)
 //---------------------------------------------------------------------
-enum View { kFinal = 0, kGlowOnly = 1, kGlowInput = 2 };
+enum View { kFinal = 0, kGlowOnly = 1, kGlowInput = 2, kIrisForm = 3, kDirtImage = 4, kDirtRange = 5, kDirtOnly = 6 };  // 3 から後は 1.9.0
 enum CaMode { kCaNone = 0, kCaRadius = 1, kCaShiftRadial = 2, kCaShiftParallel = 3 };
 using Op = FILTER_ITEM_HIDE_RULE::OPERATOR;
 
@@ -145,10 +147,16 @@ auto exposure = FILTER_ITEM_TRACK(L"露出", 0.0, -10.0, 10.0, 0.01);
 auto reveal_amount = FILTER_ITEM_TRACK(L"グロー::出現", 100.0, 0.0, 100.0, 0.1);
 auto falloff = FILTER_ITEM_TRACK(L"減衰", 2.0, 0.5, 4.0, 0.01);
 // 絞り (1.5.0): 種類が「絞り」のときだけ出す
-// 1.8.0: 形を画像から作る (ハート・星など)。既定は今までと同じ多角形
-FILTER_ITEM_SELECT::ITEM iris_shape_list[] = {{L"多角形", 0}, {L"画像", 1}, {nullptr, 0}};
+// 1.8.0: 形を画像から作る (ハート・星など)。既定は今までと同じ多角形。1.9.0: 別のレイヤー (図形・テキスト・動画) からも作る
+FILTER_ITEM_SELECT::ITEM iris_shape_list[] = {{L"多角形", 0}, {L"画像", 1}, {L"別のレイヤー", 2}, {nullptr, 0}};
 auto iris_shape = FILTER_ITEM_SELECT(L"絞り::形", 0, iris_shape_list);
 auto iris_file = FILTER_ITEM_FILE(L"絞り::形の画像", L"", kImageFilter);
+FILTER_ITEM_SELECT::ITEM iris_ref_list[] = {{L"相対 (-1 = 1つ上)", 0}, {L"レイヤー番号", 1}, {nullptr, 0}};
+auto iris_ref = FILTER_ITEM_SELECT(L"絞り::レイヤーの指定", 0, iris_ref_list);
+auto iris_layer = FILTER_ITEM_TRACK(L"絞り::レイヤー", -1.0, -100.0, 999.0, 1.0);
+auto iris_effects = FILTER_ITEM_CHECK(L"絞り::レイヤーの効果も使う", true);
+FILTER_ITEM_SELECT::ITEM iris_source_list[] = {{L"自動", 0}, {L"明るさ", 1}, {L"不透明度", 2}, {nullptr, 0}};
+auto iris_source = FILTER_ITEM_SELECT(L"絞り::形の取り方", 0, iris_source_list);
 auto iris_blades = FILTER_ITEM_TRACK(L"絞り::羽根の数", 6.0, 3.0, 16.0, 1.0);
 auto iris_round = FILTER_ITEM_TRACK(L"絞り::丸み", 0.0, 0.0, 100.0, 0.1);
 auto iris_rotation = FILTER_ITEM_TRACK(L"絞り::回転", 0.0, -360.0, 360.0, 0.01);
@@ -164,9 +172,17 @@ auto hide_79 = FILTER_ITEM_HIDE_RULE(L"絞り::回転", L"グロー::種類", Op
 auto hide_80 = FILTER_ITEM_HIDE_RULE(L"絞り::輪郭のくっきり", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_83 = FILTER_ITEM_HIDE_RULE(L"絞り::形", L"グロー::種類", Op::NOT_EQUAL, 2);
 auto hide_84 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_88 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤーの指定", L"絞り::形", Op::NOT_EQUAL, 2);
+auto hide_89 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤー", L"絞り::形", Op::NOT_EQUAL, 2);
+auto hide_90 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤーの効果も使う", L"絞り::形", Op::NOT_EQUAL, 2);
+auto hide_91 = FILTER_ITEM_HIDE_RULE(L"絞り::形の取り方", L"グロー::種類", Op::NOT_EQUAL, 2);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto hide_85 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"絞り::形", Op::NOT_EQUAL, 1);
-auto hide_86 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"絞り::形", Op::EQUAL, 1);
+auto hide_86 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"絞り::形", Op::GREATER, 0);
+auto hide_92 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤーの指定", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_93 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤー", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_94 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤーの効果も使う", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_95 = FILTER_ITEM_HIDE_RULE(L"絞り::形の取り方", L"絞り::形", Op::EQUAL, 0);
 #endif
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_glow = FILTER_ITEM_BUTTON(L"グロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"グロー"); }); });
@@ -185,10 +201,13 @@ auto mask_layer = FILTER_ITEM_TRACK(L"マスクのレイヤー", -1.0, -100.0, 9
 FILTER_ITEM_SELECT::ITEM mask_pos_list[] = {{L"中央に合わせる", 0}, {L"レイヤーの位置", 1}, {nullptr, 0}};
 auto mask_pos = FILTER_ITEM_SELECT(L"マスクの位置", 0, mask_pos_list);
 auto mask_invert = FILTER_ITEM_CHECK(L"マスクを反転", false);
+// 1.9.0: そのレイヤーに付けたフィルタ効果も反映する (初期値は今までどおり、反映しない)
+auto mask_effects = FILTER_ITEM_CHECK(L"マスクのレイヤーの効果も使う", false);
 auto hide_2 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤーの指定", L"入力::マスク", Op::EQUAL, 0);
 auto hide_3 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤー", L"入力::マスク", Op::EQUAL, 0);
 auto hide_4 = FILTER_ITEM_HIDE_RULE(L"マスクの位置", L"入力::マスク", Op::EQUAL, 0);
 auto hide_5 = FILTER_ITEM_HIDE_RULE(L"マスクを反転", L"入力::マスク", Op::EQUAL, 0);
+auto hide_96 = FILTER_ITEM_HIDE_RULE(L"マスクのレイヤーの効果も使う", L"入力::マスク", Op::EQUAL, 0);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_input = FILTER_ITEM_BUTTON(L"入力::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"入力"); }); });
 #endif
@@ -203,10 +222,10 @@ auto ca_angle = FILTER_ITEM_TRACK(L"色収差の角度", 0.0, -360.0, 360.0, 0.0
 auto hide_6 = FILTER_ITEM_HIDE_RULE(L"色収差の強さ", L"色収差", Op::NOT_EQUAL, 1);
 auto hide_7 = FILTER_ITEM_HIDE_RULE(L"色収差のずれ", L"色収差", Op::LESS, 2);
 auto hide_8 = FILTER_ITEM_HIDE_RULE(L"色収差の角度", L"色収差", Op::NOT_EQUAL, 3);
-FILTER_ITEM_SELECT::ITEM tint_mode_list[] = {{L"なし", 0}, {L"乗算", 1}, {L"オーバーレイ", 2}, {L"カラー化", 3}, {L"マルチカラー", 4}, {nullptr, 0}};
+FILTER_ITEM_SELECT::ITEM tint_mode_list[] = {{L"なし", 0}, {L"乗算", 1}, {L"オーバーレイ", 2}, {L"ソフトライト", 5}, {L"カラー化", 3}, {L"マルチカラー", 4}, {nullptr, 0}};
 auto tint_mode = FILTER_ITEM_SELECT(L"ティント", 0, tint_mode_list);
 auto tint_color = FILTER_ITEM_COLOR(L"ティントの色", 0, PIXEL_RGBA::FROM_CODE(0xff9a3c));
-auto hide_9 = FILTER_ITEM_HIDE_RULE(L"ティントの色", L"ティント", Op::GREATER, 3);
+auto hide_9 = FILTER_ITEM_HIDE_RULE(L"ティントの色", L"ティント", Op::EQUAL, 4);
 auto tint_inner = FILTER_ITEM_COLOR(L"芯の色", 0, PIXEL_RGBA::FROM_CODE(0xffffff));
 auto tint_middle = FILTER_ITEM_COLOR(L"中間の色", 0, PIXEL_RGBA::FROM_CODE(0xffb040));
 auto tint_outer = FILTER_ITEM_COLOR(L"外側の色", 0, PIXEL_RGBA::FROM_CODE(0xff3010));
@@ -325,6 +344,7 @@ auto ibg_file = FILTER_ITEM_FILE(L"光の元::画像", L"", kImageFilter);
 FILTER_ITEM_SELECT::ITEM ibg_ref_list[] = {{L"相対 (-1 = 1つ上)", 0}, {L"レイヤー番号", 1}, {nullptr, 0}};
 auto ibg_ref = FILTER_ITEM_SELECT(L"光の元::レイヤーの指定", 0, ibg_ref_list);
 auto ibg_layer = FILTER_ITEM_TRACK(L"光の元::レイヤー", -1.0, -100.0, 999.0, 1.0);
+auto ibg_effects = FILTER_ITEM_CHECK(L"光の元::レイヤーの効果も使う", false);  // 1.9.0
 FILTER_ITEM_SELECT::ITEM ibg_pos_list[] = {{L"中央に合わせる", 0}, {L"全体を覆う", 1}, {L"レイヤーの位置", 2}, {nullptr, 0}};
 auto ibg_pos = FILTER_ITEM_SELECT(L"光の元::位置", 0, ibg_pos_list);
 auto ibg_scale = FILTER_ITEM_TRACK(L"光の元::拡大率", 100.0, 1.0, 1000.0, 0.1);
@@ -336,6 +356,7 @@ auto edge_pos = FILTER_ITEM_SELECT(L"光の元::輪郭の位置", 1, edge_pos_li
 auto hide_48 = FILTER_ITEM_HIDE_RULE(L"光の元::画像", L"光の元", Op::NOT_EQUAL, 1);
 auto hide_49 = FILTER_ITEM_HIDE_RULE(L"光の元::レイヤーの指定", L"光の元", Op::LESS, 2);
 auto hide_50 = FILTER_ITEM_HIDE_RULE(L"光の元::レイヤー", L"光の元", Op::LESS, 2);
+auto hide_97 = FILTER_ITEM_HIDE_RULE(L"光の元::レイヤーの効果も使う", L"光の元", Op::LESS, 2);
 auto hide_51 = FILTER_ITEM_HIDE_RULE(L"光の元::位置", L"光の元", Op::LESS, 1);
 auto hide_52 = FILTER_ITEM_HIDE_RULE(L"光の元::拡大率", L"光の元", Op::LESS, 1);
 auto hide_53 = FILTER_ITEM_HIDE_RULE(L"光の元::混ぜ方", L"光の元", Op::EQUAL, 0);
@@ -345,11 +366,22 @@ auto hide_55 = FILTER_ITEM_HIDE_RULE(L"光の元::輪郭の位置", L"光の元"
 auto reset_ibg = FILTER_ITEM_BUTTON(L"画像ベースグロー::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"画像ベースグロー"); }); });
 #endif
 auto group_dirt = FILTER_ITEM_GROUP(L"レンズダート", false);
-FILTER_ITEM_SELECT::ITEM dirt_mode_list[] = {{L"なし", 0}, {L"自動生成", 1}, {L"画像ファイル", 2}, {nullptr, 0}};
+FILTER_ITEM_SELECT::ITEM dirt_mode_list[] = {{L"なし", 0}, {L"自動生成", 1}, {L"画像ファイル", 2}, {L"別のレイヤー", 3}, {nullptr, 0}};
 auto dirt_mode = FILTER_ITEM_SELECT(L"レンズダート::種類", 0, dirt_mode_list);
 auto dirt_file = FILTER_ITEM_FILE(L"レンズダート::画像", L"", kImageFilter);
+// 1.9.0: 汚れを別のレイヤーから
+FILTER_ITEM_SELECT::ITEM dirt_ref_list[] = {{L"相対 (-1 = 1つ上)", 0}, {L"レイヤー番号", 1}, {nullptr, 0}};
+auto dirt_ref = FILTER_ITEM_SELECT(L"レンズダート::レイヤーの指定", 0, dirt_ref_list);
+auto dirt_layer = FILTER_ITEM_TRACK(L"レンズダート::レイヤー", -1.0, -100.0, 999.0, 1.0);
+auto dirt_effects = FILTER_ITEM_CHECK(L"レンズダート::レイヤーの効果も使う", true);
 auto dirt_strength = FILTER_ITEM_TRACK(L"レンズダート::強さ", 1.0, 0.0, 10.0, 0.01);
 auto dirt_scale = FILTER_ITEM_TRACK(L"レンズダート::拡大率", 100.0, 10.0, 1000.0, 0.1);
+auto dirt_repeat = FILTER_ITEM_CHECK(L"レンズダート::端を繰り返す", false);  // 1.9.0
+// 1.9.0: 100% (初期値) = 汚れは光の色になる、0% = 汚れの画像の色のまま (光の明るさだけを使う)
+auto dirt_inherit = FILTER_ITEM_TRACK(L"レンズダート::光の色に染める", 100.0, 0.0, 100.0, 0.1);
+// 1.9.0: 汚れが出る範囲 (汚れに掛ける光) だけの明るさの調整。汚れの画像そのものは変えない
+auto dirt_range_exposure = FILTER_ITEM_TRACK(L"レンズダート::範囲の露出", 0.0, -10.0, 10.0, 0.01);
+auto dirt_range_gamma = FILTER_ITEM_TRACK(L"レンズダート::範囲のガンマ", 1.0, 0.2, 5.0, 0.01);
 auto dirt_seed = FILTER_ITEM_TRACK(L"レンズダート::シード", 0.0, 0.0, 999.0, 1.0);
 auto dirt_twinkle = FILTER_ITEM_TRACK(L"レンズダート::瞬き", 0.0, 0.0, 100.0, 0.1);
 auto dirt_twinkle_speed = FILTER_ITEM_TRACK(L"レンズダート::瞬きの速さ", 2.0, 0.1, 30.0, 0.01);
@@ -359,6 +391,13 @@ auto hide_58 = FILTER_ITEM_HIDE_RULE(L"レンズダート::拡大率", L"レン�
 auto hide_59 = FILTER_ITEM_HIDE_RULE(L"レンズダート::シード", L"レンズダート::種類", Op::NOT_EQUAL, 1);
 auto hide_60 = FILTER_ITEM_HIDE_RULE(L"レンズダート::瞬き", L"レンズダート::種類", Op::EQUAL, 0);
 auto hide_61 = FILTER_ITEM_HIDE_RULE(L"レンズダート::瞬きの速さ", L"レンズダート::種類", Op::EQUAL, 0);
+auto hide_98 = FILTER_ITEM_HIDE_RULE(L"レンズダート::レイヤーの指定", L"レンズダート::種類", Op::NOT_EQUAL, 3);
+auto hide_99 = FILTER_ITEM_HIDE_RULE(L"レンズダート::レイヤー", L"レンズダート::種類", Op::NOT_EQUAL, 3);
+auto hide_100 = FILTER_ITEM_HIDE_RULE(L"レンズダート::レイヤーの効果も使う", L"レンズダート::種類", Op::NOT_EQUAL, 3);
+auto hide_101 = FILTER_ITEM_HIDE_RULE(L"レンズダート::端を繰り返す", L"レンズダート::種類", Op::LESS, 2);
+auto hide_102 = FILTER_ITEM_HIDE_RULE(L"レンズダート::光の色に染める", L"レンズダート::種類", Op::EQUAL, 0);
+auto hide_103 = FILTER_ITEM_HIDE_RULE(L"レンズダート::範囲の露出", L"レンズダート::種類", Op::EQUAL, 0);
+auto hide_104 = FILTER_ITEM_HIDE_RULE(L"レンズダート::範囲のガンマ", L"レンズダート::種類", Op::EQUAL, 0);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_dirt = FILTER_ITEM_BUTTON(L"レンズダート::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"レンズダート"); }); });
 #endif
@@ -410,24 +449,33 @@ auto hide_75 = FILTER_ITEM_HIDE_RULE(L"位置マスク::反転", L"位置マス�
 auto reset_pmask = FILTER_ITEM_BUTTON(L"位置マスク::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"位置マスク"); }); });
 #endif
 auto group_output = FILTER_ITEM_GROUP(L"出力");
-FILTER_ITEM_SELECT::ITEM view_list[] = {{L"最終結果", 0}, {L"グローのみ", 1}, {L"グローの入力", 2}, {nullptr, 0}};
+// 1.9.0: 絞りとレンズダートの確認用の表示
+FILTER_ITEM_SELECT::ITEM view_list[] = {{L"最終結果", kFinal}, {L"グローのみ", kGlowOnly}, {L"グローの入力", kGlowInput}, {L"絞りの形", kIrisForm},
+                                        {L"レンズダートのみ", kDirtOnly}, {L"レンズダートの画像", kDirtImage}, {L"レンズダートの範囲", kDirtRange},
+                                        {nullptr, 0}};
 auto view = FILTER_ITEM_SELECT(L"表示", 0, view_list);
 auto source_opacity = FILTER_ITEM_TRACK(L"元画像の不透明度", 100.0, 0.0, 100.0, 0.1);
 FILTER_ITEM_SELECT::ITEM light_range_list[] = {{L"両方", 0}, {L"外側だけ", 1}, {L"内側だけ", 2}, {nullptr, 0}};
 auto light_range = FILTER_ITEM_SELECT(L"光の出る範囲", 0, light_range_list);
 auto unmult = FILTER_ITEM_CHECK(L"アンマルチ", true);
-FILTER_ITEM_SELECT::ITEM tonemap_list[] = {{L"なし", 0}, {L"ソフト", 1}, {L"フィルミック", 2}, {L"シネマ", 3}, {nullptr, 0}};
+// 値は glow.hlsl の tonemap の種類。フィルミックは ACES の近似。4 から後と強さは 1.9.0
+FILTER_ITEM_SELECT::ITEM tonemap_list[] = {{L"なし", 0}, {L"ソフト", 1}, {L"フィルミック", 2}, {L"シネマ", 3}, {L"ラインハルト", 4},
+                                           {L"ラインハルト 2", 5}, {L"ハブル", 6}, {L"AgX", 7}, {L"彩度を抑える", 8}, {nullptr, 0}};
 auto tonemap = FILTER_ITEM_SELECT(L"トーンマッピング", 0, tonemap_list);
+auto tonemap_strength = FILTER_ITEM_TRACK(L"トーンマッピングの強さ", 100.0, 0.0, 100.0, 0.1);
+auto hide_105 = FILTER_ITEM_HIDE_RULE(L"トーンマッピングの強さ", L"トーンマッピング", Op::EQUAL, 0);
 auto dither = FILTER_ITEM_CHECK(L"ディザ", true);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_output = FILTER_ITEM_BUTTON(L"出力::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"出力"); }); });
 #endif
 auto group_cs = FILTER_ITEM_GROUP(L"色空間", false);
-FILTER_ITEM_SELECT::ITEM cs_input_list[] = {{L"sRGB", 0}, {L"Rec.709 (ガンマ 2.4)", 1}, {L"Display P3", 2}, {L"Rec.2020 (ガンマ 2.4)", 3}, {L"リニア (sRGB の原色)", 4}, {L"変換しない (値のまま計算)", 5}, {nullptr, 0}};
+FILTER_ITEM_SELECT::ITEM cs_input_list[] = {{L"sRGB", 0}, {L"Rec.709 (ガンマ 2.4)", 1}, {L"Display P3", 2}, {L"Rec.2020 (ガンマ 2.4)", 3}, {L"リニア (sRGB の原色)", 4}, {L"ガンマを指定", 6}, {L"変換しない (値のまま計算)", 5}, {nullptr, 0}};
 auto cs_input = FILTER_ITEM_SELECT(L"色空間::入力", 0, cs_input_list);
+auto cs_gamma = FILTER_ITEM_TRACK(L"色空間::ガンマ", 2.2, 1.0, 4.0, 0.01);  // 1.9.0
 FILTER_ITEM_SELECT::ITEM cs_work_list[] = {{L"入力と同じ", 0}, {L"Rec.2020 (リニア)", 1}, {L"ACEScg (リニア)", 2}, {nullptr, 0}};
 auto cs_work = FILTER_ITEM_SELECT(L"色空間::計算", 0, cs_work_list);
 auto hide_76 = FILTER_ITEM_HIDE_RULE(L"色空間::計算", L"色空間::入力", Op::EQUAL, 5);
+auto hide_106 = FILTER_ITEM_HIDE_RULE(L"色空間::ガンマ", L"色空間::入力", Op::NOT_EQUAL, 6);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto reset_cs = FILTER_ITEM_BUTTON(L"色空間::初期値に戻す", [](EDIT_SECTION* e, OBJECT_HANDLE o, LPCWSTR ef, LPCWSTR) { guarded(L"ボタン", [&] { reset_group(e, o, ef, L"色空間"); }); });
 #endif
@@ -444,23 +492,25 @@ void* items[] = {
     DG_PRESET(&group_preset) DG_PRESET(&preset_kind) DG_PRESET(&preset_file) DG_BUTTON(&preset_apply)
     DG_BUTTON(&preset_save) DG_PRESET(&hide_81)
     &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
-    &iris_shape, &iris_file, &iris_blades, &iris_round, &iris_rotation, &iris_edge, &blend_mode, &hide_1, &hide_77,
-    &hide_78, &hide_79, &hide_80, &hide_83, &hide_84, DG_HIDE2(&hide_85) DG_HIDE2(&hide_86) DG_BUTTON(&reset_glow)
+    &iris_shape, &iris_file, &iris_ref, &iris_layer, &iris_effects, &iris_source, &iris_blades, &iris_round, &iris_rotation, &iris_edge,
+    &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, &hide_80, &hide_83, &hide_84, &hide_88, &hide_89, &hide_90, &hide_91,
+    DG_HIDE2(&hide_85) DG_HIDE2(&hide_86) DG_HIDE2(&hide_92) DG_HIDE2(&hide_93) DG_HIDE2(&hide_94) DG_HIDE2(&hide_95) DG_BUTTON(&reset_glow)
     &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref,
-    &mask_layer, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, DG_BUTTON(&reset_input)
+    &mask_layer, &mask_effects, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, &hide_96, DG_BUTTON(&reset_input)
     &group_style, &aspect, &angle, &ca_mode, &ca_strength, &ca_shift, &ca_angle, &hide_6, &hide_7, &hide_8,
     &tint_mode, &tint_color, &hide_9, &tint_inner, &tint_middle, &tint_outer, &tint_middle_pos, &hide_10, &hide_11,
     &hide_12, &hide_13, &tint_strength, &hide_14, DG_BUTTON(&reset_style)
-    &group_ibg, &ibg_source, &ibg_file, &ibg_ref, &ibg_layer, &ibg_pos, &ibg_scale, &ibg_mix, &edge_width,
-    &edge_pos, &hide_48, &hide_49, &hide_50, &hide_51, &hide_52, &hide_53, &hide_54, &hide_55, DG_BUTTON(&reset_ibg)
+    &group_ibg, &ibg_source, &ibg_file, &ibg_ref, &ibg_layer, &ibg_effects, &ibg_pos, &ibg_scale, &ibg_mix, &edge_width,
+    &edge_pos, &hide_48, &hide_49, &hide_50, &hide_97, &hide_51, &hide_52, &hide_53, &hide_54, &hide_55, DG_BUTTON(&reset_ibg)
     &group_flicker, &flicker_type, &flicker_strength, &flicker_speed, &flicker_seed, &flicker_source,
     &flicker_per_object, &hide_62, &hide_63, &hide_64, &hide_65, &hide_66, DG_BUTTON(&reset_flicker)
     &group_twinkle, &twinkle_cell, &twinkle_seed, DG_BUTTON(&reset_twinkle)
     &group_streak, &streak_on, &streak_strength, &streak_length, &streak_thickness, &streak_angle, &streak_color_mode, &streak_color,
     &streak_threshold, &streak_twinkle, &streak_twinkle_speed, &hide_15, &hide_16, &hide_17, &hide_18, &hide_19,
     &hide_20, &hide_21, &hide_22, &hide_82, DG_HIDE2(&hide_87) DG_BUTTON(&reset_streak)
-    &group_dirt, &dirt_mode, &dirt_file, &dirt_strength, &dirt_scale, &dirt_seed, &dirt_twinkle,
-    &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59, &hide_60, &hide_61, DG_BUTTON(&reset_dirt)
+    &group_dirt, &dirt_mode, &dirt_file, &dirt_ref, &dirt_layer, &dirt_effects, &dirt_strength, &dirt_inherit, &dirt_range_exposure,
+    &dirt_range_gamma, &dirt_scale, &dirt_repeat, &dirt_seed, &dirt_twinkle, &dirt_twinkle_speed, &hide_56, &hide_57, &hide_58, &hide_59,
+    &hide_60, &hide_61, &hide_98, &hide_99, &hide_100, &hide_101, &hide_102, &hide_103, &hide_104, DG_BUTTON(&reset_dirt)
     &group_rays, &rays_on, &rays_count, &rays_strength, &rays_length, &rays_thickness, &rays_falloff, &rays_angle,
     &rays_short, &rays_color, &rays_threshold, &hide_23, &hide_24, &hide_25, &hide_26, &hide_27, &hide_28, &hide_29,
     &hide_30, &hide_31, &rays_twinkle, &rays_twinkle_speed, &hide_32, &hide_33, DG_BUTTON(&reset_rays)
@@ -470,10 +520,11 @@ void* items[] = {
     &group_pmask, &pmask_shape, &pmask_target, &pmask_x, &pmask_y, &pmask_w, &pmask_h, &pmask_angle, &pmask_blur,
     &pmask_strength, &pmask_invert, &hide_67, &hide_68, &hide_69, &hide_70, &hide_71, &hide_72, &hide_73, &hide_74,
     &hide_75, DG_BUTTON(&reset_pmask)
-    &group_cs, &cs_input, &cs_work, &hide_76, DG_BUTTON(&reset_cs)
+    &group_cs, &cs_input, &cs_gamma, &cs_work, &hide_76, &hide_106, DG_BUTTON(&reset_cs)
     &group_quality, &blur_quality, &downsample, &upscale, &expand, &hide_45, &expand_amount, &hide_46, &hide_47,
     DG_BUTTON(&reset_quality)
-    &group_output, &view, &source_opacity, &light_range, &unmult, &tonemap, &dither, DG_BUTTON(&reset_output)
+    &group_output, &view, &source_opacity, &light_range, &unmult, &tonemap, &tonemap_strength, &hide_105, &dither,
+    DG_BUTTON(&reset_output)
     &group_diag, &diag_log, &measure_gpu, DG_BUTTON(&dump_settings) nullptr};
 
 FILTER_PLUGIN_TABLE filter_plugin_table = {
@@ -809,6 +860,7 @@ void dump_settings_cb(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, 
 //---------------------------------------------------------------------
 int g_depth = 0;            // 描画の呼び出しの深さ (1 = 普通、2 以上 = 入れ子)
 std::uint64_t g_calls = 0;  // 描画が呼ばれた回数
+std::uint64_t g_effect_copies = 0;  // 別のレイヤーを、付けた効果も反映して写した回数 (1.9.0)
 
 // 別のレイヤーの画像を写す間、設定項目の値を守る (1.8.2)。そのレイヤーがシーンで、中で LuminousGlow を使っていると、
 // 写している最中に本体がこの DLL の描画を呼び、項目の値 (この DLL に 1 組だけある) を書き換えることがありうる。
@@ -889,7 +941,17 @@ deepglow::ObjectPose pose_of(FILTER_PROC_VIDEO* video, OBJECT_HANDLE handle) {
     return pose;
 }
 
-// 本体の画像リソースに画像を写して返す (src = L"image:パス" / L"layer:番号")。使えなければ null と note。
+// レイヤーに付けた効果も反映して写す間、鍵 (g_mutex) を外す (1.9.0)。その効果に LuminousGlow があると本体がこの DLL の描画を呼ぶので、
+// 別のスレッドで呼ばれても、待ち合って固まらないように
+class MutexRelease {
+public:
+    MutexRelease() { g_mutex.unlock(); }
+    ~MutexRelease() { g_mutex.lock(); }
+    MutexRelease(const MutexRelease&) = delete;
+    MutexRelease& operator=(const MutexRelease&) = delete;
+};
+
+// 本体の画像リソースに画像を写して返す (src = L"image:パス" / L"layer:番号" / L"layer:番号+")。使えなければ null と note。
 // 参照を持つので、本体がリソースを作り直しても、描き終わるまで消えない
 ComPtr<ID3D11Texture2D> fetch_resource(FILTER_PROC_VIDEO* video, const wchar_t* name, const std::wstring& src, deepglow::Size& size,
                                        std::wstring& note) {
@@ -898,8 +960,15 @@ ComPtr<ID3D11Texture2D> fetch_resource(FILTER_PROC_VIDEO* video, const wchar_t* 
     const std::wstring dst = std::wstring(L"resource:") + name + (g_depth > 1 ? std::to_wstring(g_depth) : L"");
     {
         std::optional<ItemValuesGuard> keep;
+        std::optional<MutexRelease> open;
         if (src.starts_with(L"layer:")) keep.emplace();
-        if (!video->copy_image_resource(dst.c_str(), src.c_str())) return note = src + L" を読めない", nullptr;
+        if (src.ends_with(L"+")) {
+            ++g_effect_copies;
+            open.emplace();
+        }
+        const bool copied = video->copy_image_resource(dst.c_str(), src.c_str());
+        open.reset();
+        if (!copied) return note = src + L" を読めない", nullptr;
     }
     ComPtr<ID3D11Texture2D> tex = video->get_image_resource_texture2d(dst.c_str());
     if (!tex) return note = src + L" の画像を取れない", nullptr;
@@ -907,6 +976,18 @@ ComPtr<ID3D11Texture2D> fetch_resource(FILTER_PROC_VIDEO* video, const wchar_t* 
     tex->GetDesc(&d);
     size = {static_cast<int>(d.Width), static_cast<int>(d.Height)};
     return tex;
+}
+
+// 別のレイヤー (本体の番号) の画像を写して返す。effects = そのレイヤーに付けたフィルタ効果も反映する (1.9.0。番号のあとの +)。
+// 自分のレイヤーと、入れ子に呼ばれたときは反映しない (効果の中からこの効果がまた呼ばれて、終わらなくなるため)
+ComPtr<ID3D11Texture2D> fetch_layer(FILTER_PROC_VIDEO* video, const wchar_t* name, int layer, bool effects, deepglow::Size& size,
+                                    std::wstring& note) {
+    const std::wstring src = L"layer:" + std::to_wstring(layer);
+    if (effects && g_depth <= 1 && layer != video->object->effect_layer) {
+        if (auto tex = fetch_resource(video, name, src + L"+", size, note)) return tex;
+        note.clear();  // 本体の版によっては使えないかもしれないので、効果なしで読み直す
+    }
+    return fetch_resource(video, name, src, size, note);
 }
 
 // 入力マスクの画像を本体の画像リソースに写し、置き方を決める。使えなければ null
@@ -917,7 +998,7 @@ ComPtr<ID3D11Texture2D> fetch_mask(FILTER_PROC_VIDEO* video, bool is_filter, dee
     const int layer = mask_ref.value == 0 ? video->object->effect_layer + value : value - 1;
     if (layer < 0) return note = L"マスクのレイヤーが範囲外", nullptr;
     deepglow::Size size;
-    ComPtr<ID3D11Texture2D> tex = fetch_resource(video, L"deepglow2_mask", L"layer:" + std::to_wstring(layer), size, note);
+    ComPtr<ID3D11Texture2D> tex = fetch_layer(video, L"deepglow2_mask", layer, mask_effects.value, size, note);
     if (!tex) return note = L"マスクのレイヤー " + std::to_wstring(layer) + L" に画像が無い (" + note + L")", nullptr;
     deepglow::MaskPlacement placement;
     if (mask_pos.value == 1) {
@@ -960,10 +1041,11 @@ void process_video(FILTER_PROC_VIDEO* video) {
     const deepglow::Size src_size{static_cast<int>(sd.Width), static_cast<int>(sd.Height)};
     const double time = video->object->time;
     const int obj_index = std::max(video->object->index, 0);
+    const std::uint64_t effect_copies = g_effect_copies;
 
     // 色空間 (S11)
-    const auto cs = deepglow::make_color_space(static_cast<deepglow::InputSpace>(std::clamp(cs_input.value, 0, 5)),
-                                               static_cast<deepglow::WorkSpace>(std::clamp(cs_work.value, 0, 2)));
+    const auto cs = deepglow::make_color_space(static_cast<deepglow::InputSpace>(std::clamp(cs_input.value, 0, 6)),
+                                               static_cast<deepglow::WorkSpace>(std::clamp(cs_work.value, 0, 2)), cs_gamma.value);
     const auto to_linear = [&](double t) { return static_cast<float>(deepglow::cs_decode(cs, t)); };
 
     deepglow::GlowSettings settings;
@@ -976,18 +1058,29 @@ void process_video(FILTER_PROC_VIDEO* video) {
     settings.iris.roundness = iris_round.value / 100.0;
     settings.iris.rotation_deg = iris_rotation.value;
     settings.iris.edge = iris_edge.value / 100.0;
-    // 画像の形 (1.8.0)。使えなければ多角形で描く
+    // 画像の形 (1.8.0)・別のレイヤーの形 (1.9.0)。使えなければ多角形で描く
     deepglow::win::IrisImage iris_image;
-    if (settings.mode == deepglow::GlowMode::Iris && iris_shape.value == 1) {
-        const std::wstring path = iris_file.value ? iris_file.value : L"";
+    if (settings.mode == deepglow::GlowMode::Iris && iris_shape.value != 0) {
+        const auto from = static_cast<deepglow::IrisMaskSource>(std::clamp(iris_source.value, 0, 2));
         std::wstring note;
-        const auto fetch = [&](const std::wstring& p, std::wstring& why) {
+        if (iris_shape.value == 1) {
+            const std::wstring path = iris_file.value ? iris_file.value : L"";
+            const auto fetch = [&](const std::wstring& p, std::wstring& why) {
+                deepglow::Size size;
+                return fetch_resource(video, L"deepglow2_iris", L"image:" + p, size, why);
+            };
+            if (!path.empty()) iris_image = g_iris_images.get(path, from, settings.iris.roundness, fetch, note);
+            if (!note.empty()) log_error_once(L"絞りの形の画像: " + note);
+        } else {
+            const int layer = resolve_layer(video, iris_ref.value, iris_layer.value);
             deepglow::Size size;
-            return fetch_resource(video, L"deepglow2_iris", L"image:" + p, size, why);
-        };
-        if (!path.empty()) iris_image = g_iris_images.get(path, settings.iris.roundness, fetch, note);
+            ComPtr<ID3D11Texture2D> tex;
+            if (layer >= 0) tex = fetch_layer(video, L"deepglow2_iris", layer, iris_effects.value, size, note);
+            else note = L"レイヤーが範囲外";
+            if (tex) iris_image = g_iris_images.get_layer(tex.Get(), size, from, settings.iris.roundness, note);
+            if (!note.empty()) log_error_once(L"絞りの形のレイヤー: " + note);
+        }
         if (iris_image.shape) settings.iris.image_reach = iris_image.shape->reach;
-        if (!note.empty()) log_error_once(L"絞りの形の画像: " + note);
     }
     settings.aspect = aspect.value;
     settings.angle_deg = angle.value;
@@ -1014,7 +1107,7 @@ void process_video(FILTER_PROC_VIDEO* video) {
     settings.shine.cy = shine_y.value;
     settings.rgb_radius = {radius_r.value, radius_g.value, radius_b.value};
     if (ca_mode.value == kCaRadius) settings.ca_radius = ca_strength.value / 100.0;
-    const int tint = std::clamp(tint_mode.value, 0, 4);
+    const int tint = std::clamp(tint_mode.value, 0, 5);
     settings.tint.color = color_of(cs, tint_color);
     settings.tint.strength = tint_strength.value;
     if (tint == 1) settings.tint.mode = deepglow::TintMode::Multiply;
@@ -1046,7 +1139,9 @@ void process_video(FILTER_PROC_VIDEO* video) {
     settings.hints.gain = std::exp2(exposure.value);
     if (tint == 2) settings.hints.gain *= deepglow::overlay_boost(cs, settings.tint.color, tint_strength.value);
     if (tint == 3) settings.hints.gain *= deepglow::colorize_boost(cs, settings.tint.color, tint_strength.value);
-    if (dirt_mode.value != 0) settings.hints.dirt = dirt_strength.value;
+    if (tint == 5) settings.hints.gain *= deepglow::softlight_boost(cs, settings.tint.color, tint_strength.value);
+    if (dirt_mode.value != 0)
+        settings.hints.dirt = deepglow::dirt_boost(dirt_strength.value, dirt_range_exposure.value, dirt_range_gamma.value, settings.hints.cut);
     settings.hints.shift_x = ca.dx;
     settings.hints.shift_y = ca.dy;
     settings.hints.shift_radial = ca.radial;
@@ -1064,8 +1159,13 @@ void process_video(FILTER_PROC_VIDEO* video) {
                                                   flicker_strength.value / 100.0, flicker_speed.value, fl_seed, time);
     const double light_gain = rv.gain * flicker;
 
-    const bool glow_only = view.value == kGlowOnly;
+    const bool glow_only = view.value == kGlowOnly || view.value == kDirtOnly;
     const bool view_input = view.value == kGlowInput;
+    const bool view_dirt = view.value == kDirtImage;  // 汚れの画像を見るだけなので、光は要らない (1.9.0)
+    if (view.value == kDirtRange || view.value == kDirtOnly) {  // 汚れに関わる光だけ作る
+        plan.streak = {};
+        plan.rays.clear();
+    }
     const float opacity = static_cast<float>(std::clamp(source_opacity.value / 100.0, 0.0, 1.0));
     const bool source_flicker = flicker_source.value && flicker_type.value != 0 && flicker_strength.value > 0.0;
     // 光が無く、元画像の不透明度も 100% なら何もしない (1.4.0 と同じ。このとき元画像はちらつかせない)
@@ -1073,11 +1173,33 @@ void process_video(FILTER_PROC_VIDEO* video) {
         opacity >= 1.0f)
         return;
     // 光の強さが 0 の間 (出現 0 など) は、光を作る重い処理と、そのための画像の取り込みを省く。大きさは変えない (1.8.2)
-    const bool dark = !(light_gain > 0.0) && !view_input;
+    const bool dark = (!(light_gain > 0.0) && !view_input) || view_dirt;
     if (dark) deepglow::clear_light(plan);
-    const bool shine_active = shine_on.value && !dark;
+    const bool shine_active = shine_on.value && !dark && view.value != kDirtRange && view.value != kDirtOnly;
 
     Pipeline& gpu = pipeline();
+    // 広げた後の本体の画像 (余白が無ければ元画像と同じ) を書き込み先にする
+    const auto make_dst = [&] {
+        ComPtr<ID3D11Texture2D> dst = src;
+        if (plan.margin.x > 0 || plan.margin.y > 0) {
+            video->set_image_data(nullptr, canvas.width, canvas.height);
+            dst = video->get_image_texture2d();
+        }
+        return dst;
+    };
+    // レイヤーの効果も使ったとき (1.9.0): 写している間に本体が別の絵を描いているので、自分の画像をもう 1 度もらう
+    const auto refresh_src = [&] {
+        if (g_effect_copies == effect_copies) return;
+        if (ComPtr<ID3D11Texture2D> again = video->get_image_texture2d()) src = again;
+    };
+    if (view.value == kIrisForm && settings.mode == deepglow::GlowMode::Iris) {
+        // 表示「絞りの形」(1.9.0)
+        refresh_src();
+        std::wstring error;
+        if (!gpu.draw_iris_form(make_dst().Get(), deepglow::iris_form(settings.iris), iris_image.shape.get(), iris_image.id, cs, error))
+            log_error_once(error);
+        return;
+    }
     GlowPassParams gp;
     gp.plan = plan;
     gp.iris_shape = iris_image.shape.get();
@@ -1092,7 +1214,7 @@ void process_video(FILTER_PROC_VIDEO* video) {
     gp.threshold_mode = std::clamp(threshold_mode.value, 0, 2);
     gp.saturation_bias = static_cast<float>(saturation_bias.value);
     gp.ca = ca;
-    gp.wide = dirt_mode.value != 0;
+    gp.wide = dirt_mode.value != 0 || view.value == kDirtRange;
     // 光の元: 輪郭 (S13) / 画像ベースグロー (S7)
     ComPtr<ID3D11Texture2D> ibg_tex, mask_tex, dirt_tex;  // 描き終わるまで持っておく
     if (dark) {
@@ -1111,7 +1233,7 @@ void process_video(FILTER_PROC_VIDEO* video) {
             if (!path.empty()) ibg_tex = fetch_resource(video, L"deepglow2_ibg", L"image:" + path, isz, note);
         } else {
             layer = resolve_layer(video, ibg_ref.value, ibg_layer.value);
-            if (layer >= 0) ibg_tex = fetch_resource(video, L"deepglow2_ibg", L"layer:" + std::to_wstring(layer), isz, note);
+            if (layer >= 0) ibg_tex = fetch_layer(video, L"deepglow2_ibg", layer, ibg_effects.value, isz, note);
         }
         if (ibg_tex) {
             deepglow::MaskPlacement pl;
@@ -1145,6 +1267,42 @@ void process_video(FILTER_PROC_VIDEO* video) {
             }
         }
     }
+    // レンズダート。別のレイヤー (1.9.0) は、写す間に中でこの効果が呼ばれることがあるので、必ず prepare より前に写す
+    CompositeParams cp;
+    if (dark && !view_dirt) {
+        // 光が無いので、汚れも光らない
+    } else if (dirt_mode.value == 1) {
+        cp.dirt_mode = 1;
+        cp.dirt_seed = static_cast<float>(dirt_seed.value);
+        // いちばん大きい粒の間隔: キャンバス (1.8.1 の余白のもの) の短い辺の 1/4 × 拡大率
+        cp.dirt_size = static_cast<float>(std::min(plan.base_canvas.width, plan.base_canvas.height) * 0.25 * dirt_scale.value / 100.0);
+    } else if (dirt_mode.value != 0) {
+        std::wstring note;
+        deepglow::Size dsz;
+        if (dirt_mode.value == 2) {
+            const std::wstring path = dirt_file.value ? dirt_file.value : L"";
+            if (!path.empty()) dirt_tex = fetch_resource(video, L"deepglow2_dirt", L"image:" + path, dsz, note);
+        } else {
+            const int layer = resolve_layer(video, dirt_ref.value, dirt_layer.value);
+            if (layer >= 0) dirt_tex = fetch_layer(video, L"deepglow2_dirt", layer, dirt_effects.value, dsz, note);
+            else note = L"レイヤーが範囲外";
+        }
+        if (dirt_tex) {
+            cp.dirt_mode = 2;
+            cp.dirt = dirt_tex.Get();
+            cp.dirt_map = deepglow::make_mask_map(
+                canvas, dsz, deepglow::fit_placement(plan.base_canvas, dsz, deepglow::ImageFit::Cover, dirt_scale.value / 100.0));
+        } else if (!note.empty()) {
+            log_error_once(L"レンズダート: " + note);
+        }
+    }
+    cp.dirt_strength = static_cast<float>(dirt_strength.value);
+    cp.dirt_twinkle = {static_cast<float>(dirt_twinkle.value / 100.0), static_cast<float>(dirt_twinkle_speed.value)};
+    cp.dirt_inherit = static_cast<float>(dirt_inherit.value / 100.0);
+    cp.dirt_range_gain = static_cast<float>(std::exp2(dirt_range_exposure.value));
+    cp.dirt_range_gamma = static_cast<float>(dirt_range_gamma.value);
+    cp.dirt_repeat = dirt_repeat.value;
+    refresh_src();
     // 筋・光条の追加のしきい値と瞬き (S11)。しきい値は入力の値で指定 → 計算のリニアで比べる
     gp.streak_threshold = to_linear(streak_threshold.value);
     gp.rays_threshold = to_linear(rays_threshold.value);
@@ -1186,12 +1344,7 @@ void process_video(FILTER_PROC_VIDEO* video) {
     const bool prepared = gpu.prepare(src.Get(), gp, error);
     if (!gpu.notice().empty()) log_error_once(gpu.notice());  // 絞りを指数で代わりに描いた、など (1.5.0)
     if (!prepared) return log_error_once(error);
-    ComPtr<ID3D11Texture2D> dst = src;
-    if (plan.margin.x > 0 || plan.margin.y > 0) {
-        video->set_image_data(nullptr, canvas.width, canvas.height);
-        dst = video->get_image_texture2d();
-    }
-    CompositeParams cp;
+    const ComPtr<ID3D11Texture2D> dst = make_dst();
     const double exposure_k = std::exp2(exposure.value);
     cp.gain = static_cast<float>(exposure_k * light_gain);
     cp.glow_only = glow_only;
@@ -1199,40 +1352,18 @@ void process_video(FILTER_PROC_VIDEO* video) {
     cp.blend = std::clamp(blend_mode.value, 0, 2);
     cp.source_opacity = opacity;
     cp.unmult = unmult.value;
-    cp.tonemap = std::clamp(tonemap.value, 0, 3);
+    cp.tonemap = std::clamp(tonemap.value, 0, 8);
+    cp.tonemap_strength = static_cast<float>(tonemap_strength.value / 100.0);
+    if (view_dirt || view.value == kDirtRange || view.value == kDirtOnly) cp.show = view.value;
     cp.dither = dither.value;
     cp.range = std::clamp(light_range.value, 0, 2);
     cp.flicker_source = source_flicker;
     cp.source_flicker = static_cast<float>(flicker);
     cp.pmask = pm;
-    // レンズダート
-    if (dark) {
-        // 光が無いので、汚れも光らない
-    } else if (dirt_mode.value == 1) {
-        cp.dirt_mode = 1;
-        cp.dirt_seed = static_cast<float>(dirt_seed.value);
-        // いちばん大きい粒の間隔: キャンバス (1.8.1 の余白のもの) の短い辺の 1/4 × 拡大率
-        cp.dirt_size = static_cast<float>(std::min(plan.base_canvas.width, plan.base_canvas.height) * 0.25 * dirt_scale.value / 100.0);
-    } else if (dirt_mode.value == 2) {
-        const std::wstring path = dirt_file.value ? dirt_file.value : L"";
-        std::wstring note;
-        deepglow::Size dsz;
-        if (!path.empty()) dirt_tex = fetch_resource(video, L"deepglow2_dirt", L"image:" + path, dsz, note);
-        if (dirt_tex) {
-            cp.dirt_mode = 2;
-            cp.dirt = dirt_tex.Get();
-            cp.dirt_map = deepglow::make_mask_map(
-                canvas, dsz, deepglow::fit_placement(plan.base_canvas, dsz, deepglow::ImageFit::Cover, dirt_scale.value / 100.0));
-        } else if (!note.empty()) {
-            log_error_once(L"レンズダート: " + note);
-        }
-    }
-    cp.dirt_strength = static_cast<float>(dirt_strength.value);
-    cp.dirt_twinkle = {static_cast<float>(dirt_twinkle.value / 100.0), static_cast<float>(dirt_twinkle_speed.value)};
     cp.blocky = plan.main.start_level > 0 && upscale.value == 1;
-    if (tint == 2 || tint == 3) {
-        // オーバーレイ・カラー化は合成のときに光全体へ
-        cp.tint_mode = tint == 2 ? 1 : 2;
+    if (tint == 2 || tint == 3 || tint == 5) {
+        // オーバーレイ・カラー化・ソフトライト (1.9.0) は合成のときに光全体へ
+        cp.tint_mode = tint == 2 ? 1 : (tint == 3 ? 2 : 3);
         set_color(cp.tint, settings.tint.color, 1.0);
         cp.tint[3] = static_cast<float>(std::clamp(tint_strength.value, 0.0, 1.0));
     }

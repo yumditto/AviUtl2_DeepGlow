@@ -50,12 +50,8 @@ double iris_reach(const IrisSettings& s) {
     return std::sqrt(2.0) * iris_circumradius(s.blades, s.roundness);
 }
 
-IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const QualityParams& q, Quality quality) {
+IrisPlan iris_form(const IrisSettings& s) {
     IrisPlan p;
-    const int n = layer.levels();
-    if (n == 0 || static_cast<int>(layer.pyramid.size.size()) != n || static_cast<int>(layer.level_pos.size()) != n) return p;
-
-    // 形
     p.blades = clamp_blades(s.blades);
     p.roundness = static_cast<float>(clamp_roundness(s.roundness));
     p.sector = static_cast<float>(2.0 * kPi / p.blades);
@@ -66,6 +62,18 @@ IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const Qua
     p.phase = static_cast<float>(phase);
     const double rc = p.image ? std::min(s.image_reach, kIrisShapeMaxReach) : iris_circumradius(p.blades, p.roundness);
     p.shape_scale = static_cast<float>(1.0 / rc);
+    return p;
+}
+
+double iris_view_radius(const IrisPlan& form, Size canvas) {
+    return std::max(0.45 * std::min(canvas.width, canvas.height) * form.shape_scale, 0.5);
+}
+
+IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const QualityParams& q, Quality quality) {
+    const int n = layer.levels();
+    if (n == 0 || static_cast<int>(layer.pyramid.size.size()) != n || static_cast<int>(layer.level_pos.size()) != n) return {};
+    IrisPlan p = iris_form(s);
+    const double rc = p.image ? std::min(s.image_reach, kIrisShapeMaxReach) : iris_circumradius(p.blades, p.roundness);
 
     // 色ごとの段数と、最後の段の帯の終わり (段の位置 s)
     const double s0 = q.level_sigma0;

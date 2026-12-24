@@ -49,13 +49,16 @@ struct GlowConstants {
     float fuse_a[4], fuse_b[4], fuse_w[4];             // S14
     float act[4] = {-1e30f, -1e30f, 1e30f, 1e30f};     // S16: 光の元が 0 でないかもしれない範囲 (既定は全体)
     float wr[4] = {-1e30f, -1e30f, 1e30f, 1e30f};      // S16: 前処理が書く範囲 (外は誰も読まない。既定は全体)
+    float out_p[4];                                    // 1.9.0: トーンマッピング・確認用の表示
+    float dirt_q[4];                                   // 1.9.0: レンズダートの範囲と繰り返し
 };
-static_assert(sizeof(GlowConstants) == 992);
+static_assert(sizeof(GlowConstants) == 1024);
 static_assert(offsetof(GlowConstants, rays_color) == 256);
 static_assert(offsetof(GlowConstants, cs_p) == 304);
 static_assert(offsetof(GlowConstants, ray_m) == 528);
 static_assert(offsetof(GlowConstants, shine_a) == 816);
 static_assert(offsetof(GlowConstants, fuse_a) == 912);
+static_assert(offsetof(GlowConstants, out_p) == 992);
 
 // iris.hlsl の cbuffer IrisParams と同じ並び (1.5.0)
 struct IrisConstants {
@@ -78,6 +81,34 @@ static_assert(sizeof(IrisConstants) == 1184);
 static_assert(offsetof(IrisConstants, band_a) == 160);
 static_assert(offsetof(IrisConstants, band_f) == 928);
 constexpr DXGI_FORMAT kFftFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;  // FFT の途中 (複素数 2 つ)
+
+// iris.hlsl のシェーダを 1 つ動かす (t2 = 形の表は呼び出し側で付け外しする)
+void run_iris_shader(ID3D11DeviceContext* ctx, ID3D11Buffer* cb, ID3D11SamplerState* smp, ID3D11ComputeShader* cs, const IrisConstants& c,
+                     ID3D11ShaderResourceView* t0, ID3D11ShaderResourceView* t1, ID3D11UnorderedAccessView* u0,
+                     ID3D11UnorderedAccessView* u1, int gx, int gy) {
+    ctx->UpdateSubresource(cb, 0, nullptr, &c, 0, 0);
+    ctx->CSSetShader(cs, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cb);
+    ctx->CSSetSamplers(0, 1, &smp);
+    ID3D11ShaderResourceView* srv[2] = {t0, t1};
+    ID3D11UnorderedAccessView* uav[2] = {u0, u1};
+    ctx->CSSetShaderResources(0, 2, srv);
+    ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
+    ctx->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), 1);
+    ID3D11ShaderResourceView* no_srv[2] = {};
+    ID3D11UnorderedAccessView* no_uav[2] = {};
+    ctx->CSSetShaderResources(0, 2, no_srv);
+    ctx->CSSetUnorderedAccessViews(0, 2, no_uav, nullptr);
+}
+
+// 絞りの形 (多角形の物差し・画像の向きと大きさ) を定数に入れる
+void set_iris_form(IrisConstants& c, const IrisPlan& ip) {
+    c.shape[0] = ip.sector;
+    c.shape[1] = ip.apothem;
+    c.shape[2] = ip.shape_scale;
+    c.shape[3] = ip.roundness;
+    c.phase[0] = ip.phase;
+}
 
 bool compile_cs(ID3D11Device* device, const char* src, const char* file, const char* entry, ComPtr<ID3D11ComputeShader>& out,
                 std::wstring& error) {
@@ -556,11 +587,7 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
     c.rect[1] = r.y0;
     c.rect[2] = r.x1;
     c.rect[3] = r.y1;
-    c.shape[0] = ip.sector;
-    c.shape[1] = ip.apothem;
-    c.shape[2] = ip.shape_scale;
-    c.shape[3] = ip.roundness;
-    c.phase[0] = ip.phase;
+    set_iris_form(c, ip);
     for (int k = 0; k < 3; ++k) c.energy[k] = ip.energy[static_cast<size_t>(k)];
     if (ip.edge > 0.0f) c.edge[0] = 1.0f;  // 輪郭のくっきり (1.5.1)
     if (wide_out) {
@@ -577,21 +604,8 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
         }
     }
     auto go = [&](ID3D11ComputeShader* cs, PoolTexture* t0, PoolTexture* t1, PoolTexture* u0, PoolTexture* u1, int gx, int gy) {
-        ctx->UpdateSubresource(cb_iris_.Get(), 0, nullptr, &c, 0, 0);
-        ctx->CSSetShader(cs, nullptr, 0);
-        ID3D11Buffer* cb = cb_iris_.Get();
-        ctx->CSSetConstantBuffers(0, 1, &cb);
-        ID3D11SamplerState* smp = lin_border_.Get();
-        ctx->CSSetSamplers(0, 1, &smp);
-        ID3D11ShaderResourceView* srv[2] = {t0 ? t0->srv.Get() : nullptr, t1 ? t1->srv.Get() : nullptr};
-        ID3D11UnorderedAccessView* uav[2] = {u0 ? u0->uav.Get() : nullptr, u1 ? u1->uav.Get() : nullptr};
-        ctx->CSSetShaderResources(0, 2, srv);
-        ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
-        ctx->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), 1);
-        ID3D11ShaderResourceView* no_srv[2] = {};
-        ID3D11UnorderedAccessView* no_uav[2] = {};
-        ctx->CSSetShaderResources(0, 2, no_srv);
-        ctx->CSSetUnorderedAccessViews(0, 2, no_uav, nullptr);
+        run_iris_shader(ctx, cb_iris_.Get(), lin_border_.Get(), cs, c, t0 ? t0->srv.Get() : nullptr, t1 ? t1->srv.Get() : nullptr,
+                        u0 ? u0->uav.Get() : nullptr, u1 ? u1->uav.Get() : nullptr, gx, gy);
     };
     PoolTexture* a = pool_.acquire(ip.nx, ip.ny, kFftFormat, error);
     if (!a) return nullptr;
@@ -671,6 +685,20 @@ bool Pipeline::make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& 
     v.Texture2D.MipLevels = 1;
     const HRESULT hr = device_->CreateShaderResourceView(tex, &v, &srv);
     if (FAILED(hr)) return error = hr_text((std::wstring(L"CreateShaderResourceView(") + what + L")").c_str(), hr), false;
+    return true;
+}
+
+bool Pipeline::make_dst_uav(ID3D11Texture2D* dst, Size canvas, ComPtr<ID3D11UnorderedAccessView>& uav, std::wstring& error) {
+    D3D11_TEXTURE2D_DESC dd{};
+    dst->GetDesc(&dd);
+    if (static_cast<int>(dd.Width) != canvas.width || static_cast<int>(dd.Height) != canvas.height)
+        return error = L"書き込み先の大きさが余白付きの大きさと違う", false;
+    if (!(dd.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) return error = L"書き込み先に UAV を作れない (bind に UAV が無い)", false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = typed_format(dd.Format);
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    const HRESULT hr = device_->CreateUnorderedAccessView(dst, &ud, &uav);
+    if (FAILED(hr)) return error = hr_text(L"CreateUnorderedAccessView(書き込み先)", hr), false;
     return true;
 }
 
@@ -912,17 +940,8 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
 
     const GlowPlan& plan = plan_;
     const Size canvas = plan.canvas;
-    D3D11_TEXTURE2D_DESC dd{};
-    dst->GetDesc(&dd);
-    if (static_cast<int>(dd.Width) != canvas.width || static_cast<int>(dd.Height) != canvas.height)
-        return error = L"書き込み先の大きさが余白付きの大きさと違う", false;
-    if (!(dd.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) return error = L"書き込み先に UAV を作れない (bind に UAV が無い)", false;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-    ud.Format = typed_format(dd.Format);
-    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11UnorderedAccessView> dst_uav;
-    HRESULT hr = device_->CreateUnorderedAccessView(dst, &ud, &dst_uav);
-    if (FAILED(hr)) return error = hr_text(L"CreateUnorderedAccessView(書き込み先)", hr), false;
+    if (!make_dst_uav(dst, canvas, dst_uav, error)) return false;
 
     // レンズダートの画像を読めなければ、ダートなしで描く (ここでやめると、広げた後の空の画像が残ってオブジェクトが消える。1.8.2)
     ComPtr<ID3D11ShaderResourceView> dirt_srv;
@@ -944,11 +963,14 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
         c.offset[0] = plan.margin.x;
         c.offset[1] = plan.margin.y;
         set_color_space(c, cs_);
-        int flags = (params.glow_only ? 1 : 0) | (std::clamp(params.tint_mode, 0, 2) << 11);
+        int flags = (params.glow_only ? 1 : 0) | (std::clamp(params.tint_mode, 0, 3) << 11);
         set4(c.tint, params.tint);
         flags |= (std::clamp(params.blend, 0, 2) << 15) | (params.view_input ? (1 << 17) : 0) | (params.unmult ? 0 : (1 << 18)) |
-                 (std::clamp(params.tonemap, 0, 3) << 19) | (params.dither ? (1 << 21) : 0) |
-                 (std::clamp(params.range, 0, 2) << 28);
+                 (params.dither ? (1 << 21) : 0) | (std::clamp(params.range, 0, 2) << 28);
+        c.out_p[0] = static_cast<float>(std::clamp(params.tonemap, 0, 8));
+        c.out_p[1] = std::clamp(params.tonemap_strength, 0.0f, 1.0f);
+        c.out_p[2] = std::clamp(params.dirt_inherit, 0.0f, 1.0f);
+        c.out_p[3] = static_cast<float>(params.show);
         c.p0[0] = std::clamp(params.source_opacity, 0.0f, 1.0f);
         c.p0[2] = params.gain;
         if (params.flicker_source) {
@@ -1032,10 +1054,10 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
             c.shine_d[3] = static_cast<float>(shine_->height);
             for (int i = 0; i < 3; ++i) c.shine_color[i] = params.shine_color[i];
         }
-        const bool dirt_on = wide_ && (params.dirt_mode == 1 || (params.dirt_mode == 2 && dirt_srv));
-        if (dirt_on) {
-            flags |= (1 << 22) | (params.dirt_mode == 1 ? (1 << 23) : 0);
-            p.srv[4] = dirt_srv.Get();
+        // 汚れの模様 (画像か自動生成) と、それに掛ける広い光。確認用の表示 (1.9.0) では、片方だけでも使う
+        const bool pattern = params.dirt_mode == 1 || (params.dirt_mode == 2 && dirt_srv);
+        if (wide_ && (pattern || params.show == 5)) {
+            flags |= 1 << 22;
             p.srv[5] = wide_->srv.Get();
             float s[4];
             level_uv_map(plan.main.pyramid, wide_level_, s);
@@ -1046,6 +1068,14 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
                 c.tex_sz[2] = static_cast<float>(wide_->width);
                 c.tex_sz[3] = static_cast<float>(wide_->height);
             }
+            c.dirt_q[0] = params.dirt_range_gain;
+            c.dirt_q[1] = 1.0f / std::max(params.dirt_range_gamma, 0.01f);
+            c.dirt_q[3] = (params.dirt_range_gain != 1.0f || params.dirt_range_gamma != 1.0f) ? 1.0f : 0.0f;
+        }
+        if (pattern) {
+            if (params.dirt_mode == 1) flags |= 1 << 23;
+            p.srv[4] = dirt_srv.Get();
+            c.dirt_q[2] = params.dirt_repeat ? 1.0f : 0.0f;
             set4(c.dirt_m, params.dirt_map.m);
             set4(c.dirt_c, params.dirt_map.c);
             set4(c.dirt_s, params.dirt_map.s);
@@ -1167,6 +1197,102 @@ bool Pipeline::read_image(ID3D11Texture2D* src, const std::function<void(int, in
         }
     });
     ctx->Unmap(staging.Get(), 0);
+    return true;
+}
+
+bool Pipeline::read_cells(ID3D11Texture2D* src, const PixelRect& area, int f, Size size, std::vector<std::uint16_t>& half,
+                          std::wstring& error) {
+    half.clear();
+    if (!src) return error = L"null", false;
+    if (f < 1 || size.width < 1 || size.height < 1 || size.width > kIrisMaskSize || size.height > kIrisMaskSize)
+        return error = L"読む範囲がおかしい", false;
+    ComPtr<ID3D11Device> device;
+    src->GetDevice(&device);
+    if (!device) return error = L"デバイスを取れない", false;
+    if (!ensure_device(device.Get(), error) || !ensure_iris(error)) return false;
+    if (!iris_reduce_error_.empty()) return error = iris_reduce_error_, false;
+    if (!cs_iris_reduce_ && !compile_cs(device_.Get(), shaders::k_iris, "iris.hlsl", "cs_iris_reduce", cs_iris_reduce_, error))
+        return iris_reduce_error_ = error, false;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (!make_srv(src, srv, L"絞りの形のレイヤー", error)) return false;
+    if (!cells_staging_) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = td.Height = kIrisMaskSize;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = kWorkFormat;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        const HRESULT hr = device_->CreateTexture2D(&td, nullptr, &cells_staging_);
+        if (FAILED(hr)) return error = hr_text(L"CreateTexture2D(絞りの形の読み取り)", hr), false;
+    }
+    pool_.begin_frame(0);
+    PoolTexture* small = pool_.acquire(kIrisMaskSize, kIrisMaskSize, kWorkFormat, error);
+    if (!small) return false;
+    IrisConstants c{};
+    c.fft[0] = f;
+    c.area[0] = size.width;
+    c.area[1] = size.height;
+    c.rect[0] = area.x0;
+    c.rect[1] = area.y0;
+    c.rect[2] = area.x1;
+    c.rect[3] = area.y1;
+    ComPtr<ID3D11DeviceContext> ctx;
+    device_->GetImmediateContext(&ctx);
+    {
+        StateGuard guard(ctx.Get(), own_state_.Get());
+        run_iris_shader(ctx.Get(), cb_iris_.Get(), lin_border_.Get(), cs_iris_reduce_.Get(), c, srv.Get(), nullptr, small->uav.Get(),
+                        nullptr, dispatch_count(size.width, kGroup), dispatch_count(size.height, kGroup));
+    }
+    const D3D11_BOX box{0, 0, 0, static_cast<UINT>(size.width), static_cast<UINT>(size.height), 1};
+    ctx->CopySubresourceRegion(cells_staging_.Get(), 0, 0, 0, 0, small->tex.Get(), 0, &box);
+    TexturePool::release(small);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    const HRESULT hr = ctx->Map(cells_staging_.Get(), 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) return error = hr_text(L"Map(絞りの形の読み取り)", hr), false;
+    const std::size_t line = static_cast<std::size_t>(size.width) * 4;
+    half.resize(line * static_cast<std::size_t>(size.height));
+    for (std::size_t y = 0; y < static_cast<std::size_t>(size.height); ++y)
+        std::memcpy(half.data() + y * line, static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch, line * sizeof(std::uint16_t));
+    ctx->Unmap(cells_staging_.Get(), 0);
+    return true;
+}
+
+bool Pipeline::draw_iris_form(ID3D11Texture2D* dst, const IrisPlan& form, const IrisShape* shape, std::uint64_t shape_id,
+                              const ColorSpace& cs, std::wstring& error) {
+    if (!dst) return error = L"書き込み先のテクスチャが null", false;
+    ComPtr<ID3D11Device> device;
+    dst->GetDevice(&device);
+    if (!device) return error = L"デバイスを取れない", false;
+    if (!ensure_device(device.Get(), error) || !ensure_iris(error)) return false;
+    if (!iris_view_error_.empty()) return error = iris_view_error_, false;
+    if (!cs_iris_view_ && !compile_cs(device_.Get(), shaders::k_iris, "iris.hlsl", "cs_iris_view", cs_iris_view_, error))
+        return iris_view_error_ = error, false;
+    D3D11_TEXTURE2D_DESC dd{};
+    dst->GetDesc(&dd);
+    const Size canvas{static_cast<int>(dd.Width), static_cast<int>(dd.Height)};
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    if (!make_dst_uav(dst, canvas, uav, error)) return false;
+    ComPtr<ID3D11DeviceContext> ctx;
+    device_->GetImmediateContext(&ctx);
+    if (form.image && !ensure_iris_shape(ctx.Get(), shape, shape_id, error)) return false;
+    IrisConstants c{};
+    c.area[0] = canvas.width;
+    c.area[1] = canvas.height;
+    c.flags[0] = form.image ? 1 : 0;
+    set_iris_form(c, form);
+    c.ca[0] = static_cast<float>(iris_view_radius(form, canvas));
+    c.ca[1] = static_cast<float>(cs.transfer);
+    c.ca[2] = static_cast<float>(cs.gamma);
+    {
+        StateGuard guard(ctx.Get(), own_state_.Get());
+        ID3D11ShaderResourceView* table = form.image ? shape_srv_ : nullptr;
+        ctx->CSSetShaderResources(2, 1, &table);
+        run_iris_shader(ctx.Get(), cb_iris_.Get(), lin_border_.Get(), cs_iris_view_.Get(), c, nullptr, nullptr, uav.Get(), nullptr,
+                        dispatch_count(canvas.width, kGroup), dispatch_count(canvas.height, kGroup));
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->CSSetShaderResources(2, 1, &none);
+    }
     return true;
 }
 

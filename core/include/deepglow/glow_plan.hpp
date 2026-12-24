@@ -107,8 +107,8 @@ struct ShineSettings {
 };
 
 // ティント (S5)。乗算・マルチカラーは段ごとの重みに色を掛ける (段 = 光の芯から外側へ)。
-// オーバーレイ・カラー化は合成のときに光全体へかける (GPU 側)
-enum class TintMode { None = 0, Multiply = 1, Overlay = 2, Colorize = 3, Multicolor = 4 };
+// オーバーレイ・ソフトライト (1.9.0)・カラー化は合成のときに光全体へかける (GPU 側)
+enum class TintMode { None = 0, Multiply = 1, Overlay = 2, Colorize = 3, Multicolor = 4, SoftLight = 5 };
 
 struct TintSettings {
     TintMode mode = TintMode::None;
@@ -295,6 +295,13 @@ double same_code_light(const ColorSpace& cs, double light);
 // 合成でかけるティントで、余白の縁のような暗い光が最大で何倍になるか (glow.hlsl の cs_composite と同じ式。1 以上)
 double overlay_boost(const ColorSpace& cs, const Rgb& tint, double strength);
 double colorize_boost(const ColorSpace& cs, const Rgb& tint, double strength);
+double softlight_boost(const ColorSpace& cs, const Rgb& tint, double strength);
+// ソフトライト (1.9.0): 光 m (0〜1) に色 c を重ねる (どちらも入力の値。W3C の合成の式。glow.hlsl の soft_light と同じ)
+double softlight_value(double m, double c);
+// レンズダートで足す光が、余白の縁のような暗い光では丸いグローの何倍か (MarginHints::dirt)。
+// 1.9.0: 汚れが出る範囲 = (光 × 2^exposure)^(1 / gamma)。gamma が 1 でないと暗い光ほど倍率が大きいので、
+// 丸いグローと汚れ (模様の明るさは 0.5 とみなす) を合わせてちょうど cut になる所の倍率にする
+double dirt_boost(double strength, double exposure, double gamma, double cut);
 
 // 光芒の余白 (S13): 中心から距離 d の光は d / (1 - 長さ) まで伸びるので、元画像の角で一番遠くへ伸びる分
 double shine_reach(Size src, const ShineSettings& s);       // 伸びる距離 (px、切り上げ前)
@@ -315,6 +322,8 @@ ExpLevels exp_levels(double target, double sigma0, int by_size);
 // 絞り (1.5.0)
 int iris_fft_cap(Quality q);                                   // FFT の大きさの上限
 double iris_circumradius(int blades, double roundness);        // 面積 π の形の、中心からいちばん遠い所 (≥ 1)
+IrisPlan iris_form(const IrisSettings& s);                     // 形だけを決めた計画 (光は無し。表示「絞りの形」で使う。1.9.0)
+double iris_view_radius(const IrisPlan& form, Size canvas);    // 表示「絞りの形」の大きさ: 形と同じ面積の円の半径 (px。形のいちばん遠い所が短い辺の 45%)
 double iris_reach(const IrisSettings& s);                      // 光が届く距離 / 半径 (余白に使う)
 IrisPlan make_iris_plan(const GlowLayer& layer, const IrisSettings& s, const QualityParams& q, Quality quality);
 double iris_norm(const IrisPlan& p, double x, double y);       // 絞りの形の物差しで測った距離 (段 j の px)

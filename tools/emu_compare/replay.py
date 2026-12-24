@@ -405,6 +405,12 @@ def replay(emu, content=None, read=None, upto=None):
     return out
 
 
+def attach(emu, content=None):
+    """プラグインが、シェーダで書いた画像を CPU に読むとき (1.9.0 のレイヤーの形の絞り) に、ここまでの記録を動かして中身を渡す。
+    emu.tracing = True で使う"""
+    emu.gpu_read = lambda h: replay(emu, content=content, read=h)
+
+
 def save_png(path, img):
     """sRGB の値・乗算済みαの画像を、黒の上に置いた 8bit PNG にする (見本用)"""
     rgb = np.clip(img[..., :3], 0, 1)

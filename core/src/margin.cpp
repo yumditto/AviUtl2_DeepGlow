@@ -157,6 +157,33 @@ double colorize_boost(const ColorSpace& cs, const Rgb& tint, double strength) {
     return 1.0 + std::clamp(finite_or(strength, 1.0), 0.0, 1.0) * std::max(finite_or(k, 1.0) - 1.0, 0.0);
 }
 
+double softlight_value(double m, double c) {
+    if (c <= 0.5) return m - (1.0 - 2.0 * c) * m * (1.0 - m);
+    const double d = m <= 0.25 ? ((16.0 * m - 12.0) * m + 4.0) * m : std::sqrt(m);
+    return m + (2.0 * c - 1.0) * (d - m);
+}
+
+double softlight_boost(const ColorSpace& cs, const Rgb& tint, double strength) {
+    // 暗い光は、明るい色で最大 4 倍の値になる
+    const Rgb t = cs_from_work(cs, tint);
+    const double c = std::clamp(cs_encode(cs, std::max({t.r, t.g, t.b})), 0.0, 1.0);
+    const double k = cs_decode(cs, softlight_value(std::min(cs_encode(cs, kCutLight), 1.0), c)) / kCutLight;
+    return 1.0 + std::clamp(finite_or(strength, 1.0), 0.0, 1.0) * std::max(finite_or(k, 1.0) - 1.0, 0.0);
+}
+
+double dirt_boost(double strength, double exposure, double gamma, double cut) {
+    const double s = std::max(finite_or(strength, 0.0), 0.0), e = std::exp2(std::clamp(finite_or(exposure, 0.0), -20.0, 20.0));
+    const double g = std::clamp(finite_or(gamma, 1.0), 0.05, 20.0);
+    if (g == 1.0 || !(s > 0.0) || !(cut > 0.0)) return s * e;
+    // L + 0.5 s (L e)^(1/g) = cut を解く (左辺は L について増えるだけ)。桁が大きく違うことがあるので、指数で二分する
+    double lo = -300.0, hi = 0.0;  // L = cut × 2^x
+    for (int i = 0; i < 80; ++i) {
+        const double x = 0.5 * (lo + hi), l = cut * std::exp2(x);
+        (l + 0.5 * s * std::pow(l * e, 1.0 / g) > cut ? hi : lo) = x;
+    }
+    return 2.0 * (std::exp2(-lo) - 1.0);
+}
+
 Margin fit_margin(const GlowPlan& base, const GlowSettings& s, Size src, int full, double amount) {
     const int b = base.base_margin;
     const Margin same{b, b};

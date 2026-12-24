@@ -154,3 +154,19 @@ python3 -I tools/emu_compare/margin_samples.py docs/S25_見本.png      # 前の
 
 - sweep.py・buttons.py はシェーダそのものは動かさない (シェーダの文が同じことは別に確かめる)。シェーダを変えた版どうしは pixels.py で比べる
 - 時間計測 (クエリの結果) や、本体が返す値の書式は偽物なので、実機の値とは違う
+
+## 出力・レンズダート・レイヤーの形の絞り (output_check.py・iris_layer_check.py、1.9.0)
+
+```sh
+export LUMINA_NEW_ITEMS=絞り::レイヤーの指定,絞り::レイヤー,絞り::レイヤーの効果も使う,絞り::形の取り方,マスクのレイヤーの効果も使う,光の元::レイヤーの効果も使う,レンズダート::レイヤーの指定,レンズダート::レイヤー,レンズダート::レイヤーの効果も使う,レンズダート::端を繰り返す,レンズダート::光の色に染める,レンズダート::範囲の露出,レンズダート::範囲のガンマ,トーンマッピングの強さ,色空間::ガンマ   # 1.8.2 と比べるとき
+python3 -I tools/emu_compare/output_check.py [tone|soft|gamma|dirt]       # 引数なしで全部
+python3 -I tools/emu_compare/iris_layer_check.py [shape|route|view|nest]
+python3 -I tools/emu_compare/output_samples.py docs/S26_見本.png
+```
+
+- output_check.py: 効果をかけない絵から、別に書いた式で「こうなるはず」の絵を作って比べる。差は 0.4〜1% (半精度と 8bit の補間の丸め) まで許す
+- iris_layer_check.py: 形は iris_shape_check.py と同じ別の求め方・画像ファイルで渡したときの両方と比べる
+- 偽の本体に足したもの:
+  - `layer:番号+` (レイヤーの効果も反映)。`e.layer_effects = False` で、使えない本体のまねをする
+  - `e.on_copy(dst, src)`: 画像を写す呼び出しの中で呼ぶ関数。その中で `e.run_nested(...)` を呼ぶと、本体が (別のスレッドから) この DLL の描画をもう 1 度呼ぶ場面になる
+  - `replay.attach(e, content)`: プラグインが、シェーダで書いた画像を CPU に読むとき (レイヤーの形)、ここまでの記録を lavapipe で動かした中身を渡す

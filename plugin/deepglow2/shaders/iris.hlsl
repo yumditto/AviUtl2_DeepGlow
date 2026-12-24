@@ -11,6 +11,8 @@
 //   cs_iris_multiply : 画像 (tex0) と核 (tex1) の周波数を掛け (核の合計を帯の光の量に合わせる)、列ごとに逆 FFT
 //   cs_iris_output   : 行ごとに逆 FFT して、段 j の大きさで書く。out1 = 広い光 (レンズダート用、光の割合を掛けたもの)
 //   cs_iris_shift    : 色収差 (ずらし) のとき、R と B を読む位置をずらして書き直す (8x8 スレッド)
+//   cs_iris_reduce   : 別のレイヤーの画像 (tex0) を縮める。形の表を CPU で作るために読み戻す (1.9.0。8x8 スレッド)
+//   cs_iris_view     : 表示「絞りの形」: 形を黒の上に白で描く (1.9.0。8x8 スレッド)
 //
 // 3 つの色 (実数) は複素数 2 つ (R + iG, B + 0i) に詰めて float4 1 つ (re, im, re, im) で運ぶ。
 // 実数の FFT は X(-k) = conj(X(k)) なので、掛けるときに R と G を分け直す。
@@ -310,4 +312,43 @@ void cs_iris_shift(uint3 id : SV_DispatchThreadID) {
                       tex0.SampleLevel(lin_border, uv + db, 0).b);
     out0[id.xy] = float4(c, 0.0);
     if ((ir_flags.x & 1) != 0) out1[id.xy] = float4(c * ir_wide.rgb, 0.0);
+}
+
+// 別のレイヤーの画像から形を作る (1.9.0): 範囲 ir_rect を f × f 画素 (f = ir_fft.x) ずつ平均する。大きさは ir_area.xy。
+// 端の、f 画素に足りない所は、ある分だけで平均する (core の iris_mask の read)。値は 0〜1 に切る (NaN は 0)
+[numthreads(8, 8, 1)]
+void cs_iris_reduce(uint3 id : SV_DispatchThreadID) {
+    if (any(int2(id.xy) >= ir_area.xy)) return;
+    int2 p0 = ir_rect.xy + int2(id.xy) * ir_fft.x;
+    int2 p1 = min(p0 + ir_fft.x, ir_rect.zw);
+    float4 s = float4(0.0, 0.0, 0.0, 0.0);
+    for (int y = p0.y; y < p1.y; ++y) {
+        for (int x = p0.x; x < p1.x; ++x) {
+            float4 c = tex0.Load(int3(x, y, 0));
+            s += saturate(((asuint(c) & 0x7fffffffu) > 0x7f800000u) ? float4(0.0, 0.0, 0.0, 0.0) : c);
+        }
+    }
+    int2 n = max(p1 - p0, 1);
+    out0[id.xy] = s / float(n.x * n.y);
+}
+
+// 表示「絞りの形」(1.9.0): 形 (多角形 / 画像・レイヤーの表 tex2) の濃さを、画像の中心に描く。
+// ir_area.xy = 画像の大きさ、ir_ca.x = 同じ面積の円の半径 [px]、ir_ca.y = 転送関数 (0 = sRGB, 1 = べき, 2 = そのまま), ir_ca.z = γ、
+// ir_flags.x = 1 なら表を引く
+[numthreads(8, 8, 1)]
+void cs_iris_view(uint3 id : SV_DispatchThreadID) {
+    if (any(int2(id.xy) >= ir_area.xy)) return;
+    float2 q = float2(id.xy) + 0.5 - 0.5 * float2(ir_area.xy);
+    float v = 0.0;
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            float2 p = q + (float2(b, a) + 0.5) / 4.0 - 0.5;
+            if (ir_flags.x != 0) v += image_shape(image_polar(p), 1.0 / ir_ca.x).y;
+            else v += (aperture_norm(p) < ir_ca.x) ? 1.0 : 0.0;
+        }
+    }
+    v = saturate(v / 16.0);
+    if (ir_ca.y < 0.5) v = (v <= 0.0031308) ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+    else if (ir_ca.y < 1.5) v = pow(v, 1.0 / ir_ca.z);
+    out0[id.xy] = float4(v, v, v, 1.0);
 }

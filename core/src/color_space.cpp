@@ -91,7 +91,7 @@ void luma_of(const Primaries& p, double out[3]) {
 
 }  // namespace
 
-ColorSpace make_color_space(InputSpace in, WorkSpace work) {
+ColorSpace make_color_space(InputSpace in, WorkSpace work, double gamma) {
     ColorSpace cs;
     const Primaries* prim = &kSrgb;
     switch (in) {
@@ -100,6 +100,7 @@ ColorSpace make_color_space(InputSpace in, WorkSpace work) {
         case InputSpace::DisplayP3: prim = &kP3; break;
         case InputSpace::Rec2020: cs.transfer = 1; cs.gamma = 2.4; prim = &kRec2020; break;
         case InputSpace::LinearSrgb: cs.transfer = 2; break;
+        case InputSpace::Gamma: cs.transfer = 1; cs.gamma = std::isfinite(gamma) ? std::clamp(gamma, kMinGamma, kMaxGamma) : 2.2; break;
         case InputSpace::Raw:  // 値のまま計算 (計算の色空間も使わない。輝度の係数は sRGB の原色から)
             cs.transfer = 2;
             luma_of(kSrgb, cs.luma_in);

@@ -72,7 +72,8 @@ const std::vector<const wchar_t*>& preset_reset_groups() {
 }
 
 const std::vector<const wchar_t*>& preset_reset_items() {
-    static const std::vector<const wchar_t*> g = {L"しきい値の種類", L"しきい値", L"しきい値の幅", L"彩度の偏り", L"トーンマッピング"};
+    static const std::vector<const wchar_t*> g = {L"しきい値の種類", L"しきい値", L"しきい値の幅", L"彩度の偏り", L"トーンマッピング",
+                                                L"トーンマッピングの強さ"};
     return g;
 }
 

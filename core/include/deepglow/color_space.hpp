@@ -6,7 +6,7 @@
 
 namespace deepglow {
 
-enum class InputSpace { Srgb = 0, Rec709 = 1, DisplayP3 = 2, Rec2020 = 3, LinearSrgb = 4, Raw = 5 };
+enum class InputSpace { Srgb = 0, Rec709 = 1, DisplayP3 = 2, Rec2020 = 3, LinearSrgb = 4, Raw = 5, Gamma = 6 };
 enum class WorkSpace { SameAsInput = 0, Rec2020 = 1, AcesCg = 2 };
 
 struct ColorSpace {
@@ -19,7 +19,9 @@ struct ColorSpace {
     double luma_w[3] = {0.2126, 0.7152, 0.0722};   // 計算の RGB の輝度の係数
 };
 
-ColorSpace make_color_space(InputSpace in, WorkSpace work);
+// gamma: 入力が Gamma (値 = リニアの 1 / gamma 乗。原色は sRGB。1.9.0) のときだけ使う
+inline constexpr double kMinGamma = 1.0, kMaxGamma = 4.0;
+ColorSpace make_color_space(InputSpace in, WorkSpace work, double gamma = 2.2);
 
 double cs_decode(const ColorSpace& cs, double v);  // 入力の値 → 入力のリニア (負は 0)
 double cs_encode(const ColorSpace& cs, double v);  // 入力のリニア → 入力の値
