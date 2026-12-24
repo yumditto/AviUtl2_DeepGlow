@@ -99,20 +99,23 @@ struct CompositeParams {
     bool blocky = false;     // ダウンサンプリングした光を補間なしで拡大する
     float streak_color[3] = {0, 0, 0};  // 筋の色 (計算のリニア) × 強さ
     float rays_color[3] = {0, 0, 0};    // 光条の色 (計算のリニア) × 強さ (S10)
-    int tint_mode = 0;       // 0 = なし, 1 = オーバーレイ, 2 = カラー化 (乗算・マルチカラーは段の重みに入っている)
+    int tint_mode = 0;       // 0 = なし, 1 = オーバーレイ, 2 = カラー化, 3 = ソフトライト (乗算・マルチカラーは段の重みに入っている)
     float tint[4] = {1, 1, 1, 0};  // 色 (計算のリニア) と強さ
     // 出力 (S6)
     int blend = 0;                 // 合成モード: 0 = 加算, 1 = スクリーン, 2 = 比較(明)
     bool view_input = false;       // 表示 = グローの入力 (しきい値・マスクをかけた光の元)
     float source_opacity = 1.0f;   // 元画像の不透明度 (0〜1)
     bool unmult = true;            // アンマルチ (光の明るさから不透明度を作る)
-    int tonemap = 0;               // 0 = なし, 1 = ソフト, 2 = フィルミック, 3 = シネマ
+    int tonemap = 0;               // 0 = なし, 1〜8 = glow.hlsl の tonemap の種類
+    float tonemap_strength = 1.0f; // 0〜1 (1.9.0)
+    // 確認用の表示 (1.9.0): 0 = なし, 4 = レンズダートの画像, 5 = レンズダートの範囲, 6 = レンズダートの光だけ (glow_only と一緒に使う)
+    int show = 0;
     bool dither = true;            // 光で増えた所に ±1/255 のディザ
     int range = 0;                 // 光の出る範囲 (S10): 0 = 両方, 1 = 外側だけ, 2 = 内側だけ
     bool flicker_source = false;   // 元画像もちらつかせる (S10)
     float source_flicker = 1.0f;
     GpuPositionMask pmask;         // 位置マスク (on_source でないときだけここで使う)
-    // レンズダート (S7): 0 = なし, 1 = 自動生成, 2 = 画像
+    // レンズダート (S7): 0 = なし, 1 = 自動生成, 2 = 画像 (画像ファイル・別のレイヤー)
     int dirt_mode = 0;
     ID3D11Texture2D* dirt = nullptr;  // 画像 (本体の画像リソース)
     MaskMap dirt_map;
@@ -120,6 +123,11 @@ struct CompositeParams {
     float dirt_seed = 0.0f;
     float dirt_size = 200.0f;      // 自動生成のいちばん大きい粒の間隔 (px)
     Twinkle dirt_twinkle;          // (S11)
+    // 1.9.0: 光の色に染める (1 = 光の色ごと, 0 = 光の明るさだけ)、範囲 (汚れに掛ける光) の露出の倍率とガンマ、端を繰り返す
+    float dirt_inherit = 1.0f;
+    float dirt_range_gain = 1.0f;
+    float dirt_range_gamma = 1.0f;
+    bool dirt_repeat = false;
     // 光芒 (S13)
     float shine_color[3] = {0, 0, 0};  // 計算のリニア × 強さ
     float shine_mura = 0.0f;       // 0〜1
@@ -137,6 +145,8 @@ public:
     GuardMode guard_mode() const { return guard_mode_; }
     GpuTimer& timer() { return timer_; }
     const TexturePool& pool() const { return pool_; }
+    // 最後の prepare で、絞りを細かい段で計算した計画 (1.10.0。診断用)
+    const IrisFine& fine() const { return fine_; }
 
     // 診断: 本体の画像の 1 画素を CPU に読む (R16G16B16A16_FLOAT のときだけ。GPU を待つので診断のときだけ使う)
     bool read_pixel(ID3D11Texture2D* src, int x, int y, float rgba[4], std::wstring& error);
@@ -145,6 +155,12 @@ public:
     // GPU を待つので、画像が変わったときだけ使う
     using RowReader = std::function<void(int y, float* rgba)>;
     bool read_image(ID3D11Texture2D* src, const std::function<void(int, int, const RowReader&)>& use, std::wstring& error);
+    // 別のレイヤーの形 (1.9.0): 画像の範囲 area を GPU で f × f 画素ずつ平均して (core の iris_mask の読み方)、CPU に読む。
+    // half = 半精度の RGBA を size の大きさで詰めたもの (0〜1)。GPU を待つ。prepare の前に使う
+    bool read_cells(ID3D11Texture2D* src, const PixelRect& area, int f, Size size, std::vector<std::uint16_t>& half, std::wstring& error);
+    // 表示「絞りの形」(1.9.0): 絞りの形だけを、黒の上に白で dst に描く。prepare は要らない
+    bool draw_iris_form(ID3D11Texture2D* dst, const IrisPlan& form, const IrisShape* shape, std::uint64_t shape_id, const ColorSpace& cs,
+                        std::wstring& error);
 
     // 持っている D3D のオブジェクトをすべて手放す (プラグインの終了時)
     void release() { *this = Pipeline{}; }
@@ -171,7 +187,16 @@ private:
     bool ensure_iris_shape(ID3D11DeviceContext* ctx, const IrisShape* shape, std::uint64_t id, std::wstring& error);
     PoolTexture* run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisPlan& ip, PoolTexture* src,
                           const PixelRect& rect, const LayerRun& run, PoolTexture** wide_out, int wide_at, std::wstring& error);
+    // 絞りを細かい段で計算する (1.10.0): 段の画像 src を、計画 f の大きさの FFT でたたみ込む。戻り値は光の届く範囲 (f.out) の大きさの光
+    bool ensure_fine(bool image, std::wstring& error);
+    PoolTexture* run_fine(ID3D11DeviceContext* ctx, const IrisFine& f, PoolTexture* src, std::wstring& error);
+    // その光 shaped に内側の段の光 inner (無ければ null) を足して、段の大きさにする。色収差 (ずらし) もここでかける。
+    // wide_out があれば広い光も作る (part = 段 wide_at から外のぼかし。無ければ null)
+    PoolTexture* merge_fine(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisFine& f, PoolTexture* shaped, PoolTexture* inner,
+                            PoolTexture* part, const LayerRun& run, PoolTexture** wide_out, int wide_at, std::wstring& error);
     bool make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what, std::wstring& error);
+    // 書き込み先 (大きさは canvas のはず) の UAV
+    bool make_dst_uav(ID3D11Texture2D* dst, Size canvas, ComPtr<ID3D11UnorderedAccessView>& uav, std::wstring& error);
 
     ComPtr<ID3D11Device> device_;
     bool ready_ = false;          // device_ で使うものが全部そろった
@@ -187,6 +212,14 @@ private:
     // 画像の形 (1.8.0)
     ComPtr<ID3D11ComputeShader> cs_iris_kernel_image_;
     bool iris_image_failed_ = false;
+    // 細かい段での計算 (1.10.0)。使うときに初めて作る
+    ComPtr<ID3D11ComputeShader> cs_fine_fft_, cs_fine_multiply_, cs_fine_merge_, cs_fine_kernel_, cs_fine_kernel_image_;
+    std::wstring fine_error_;             // 作れなかった理由 (同じデバイスでは作り直さない)
+    double fine_limit_ = kFineMaxArea;    // FFT の画素数の上限。GPU のメモリが足りなければ下げる
+    // 別のレイヤーの形と、表示「絞りの形」(1.9.0)
+    ComPtr<ID3D11ComputeShader> cs_iris_reduce_, cs_iris_view_;
+    std::wstring iris_reduce_error_, iris_view_error_;  // 作れなかった理由 (同じデバイスでは作り直さない)
+    ComPtr<ID3D11Texture2D> cells_staging_;             // read_cells 用
     struct ShapeTexture {
         std::uint64_t id = 0, used = 0;
         ComPtr<ID3D11Texture2D> tex;
@@ -211,6 +244,9 @@ private:
     PoolTexture* canvas0_ = nullptr; // キャンバスの段 0 (光の元。計算のリニア)
     PoolTexture* glow_ = nullptr;    // 丸いグロー (top 段。段 0 を合成で作るときは段 1 の足し上げ)
     int glow_level_ = 0;             // glow_ の段
+    IrisFine fine_;                  // 絞りを細かい段で計算する計画 (1.10.0。使わなければ enabled = false)
+    bool glow_canvas_ = false;       // glow_ と wide_ は作業空間ではなくキャンバスの上にある (1.10.0)
+    std::array<float, 3> weight0_{}; // 段 0 を合成で作るときの重み
     PixelRect src_rect_;                  // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲
     PixelRect fuse_act_;                  // S16: 合成で段 0 を作るときに、段 0 のぼかしを読む範囲
     PoolTexture* streak_ = nullptr;  // 筋

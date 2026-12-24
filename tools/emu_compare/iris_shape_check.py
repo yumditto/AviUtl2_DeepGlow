@@ -122,16 +122,16 @@ def frame(e, settings, **kw):
     return e.trace
 
 
-def convolved(e, tr):
+def convolved(e, tr, content=None):
     src = next(i for i, v in enumerate(tr) if v['op'] == 'dispatch' and v['cs'] == 'cs_iris_source')
     out = next(i for i, v in enumerate(tr) if v['op'] == 'dispatch' and v['cs'] == 'cs_iris_output')
     p = parse_cb(tr[out]['cb'])
-    a = replay.replay(e, read=tr[src]['srv'][0], upto=src + 1)[..., :3].astype(np.float64)
+    a = replay.replay(e, content=content, read=tr[src]['srv'][0], upto=src + 1)[..., :3].astype(np.float64)
     x0, y0, x1, y1 = p['rect']
     inside = np.zeros(a.shape[:2], bool)
     inside[max(y0, 0):max(y1, 0), max(x0, 0):max(x1, 0)] = True
     a = np.where(inside[..., None], a, 0.0)
-    g = replay.replay(e, read=tr[out]['uav'][0], upto=out + 1)[..., :3].astype(np.float64)
+    g = replay.replay(e, content=content, read=tr[out]['uav'][0], upto=out + 1)[..., :3].astype(np.float64)
     return p, a, g
 
 

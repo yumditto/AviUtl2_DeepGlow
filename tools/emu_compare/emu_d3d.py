@@ -124,6 +124,27 @@ class Emu:
         self.mu.emu_start(addr, self.RET, count=2_000_000_000)
         return self.reg(UC_X86_REG_RAX)
 
+    def nested_call(self, addr, *args, thread=None):
+        """関数の置き換え (stub) の中から、もう 1 度プラグインの関数を呼ぶ (本体が、画像を写している最中に描画を呼ぶ場面。1.9.0)。
+        thread を付けると、その間だけ別のスレッドのふりをする"""
+        saved = self.mu.context_save()
+        sp = (self.reg(UC_X86_REG_RSP) - 0x4000) & ~0xf
+        extra = list(args[4:])
+        sp -= (8 * len(extra) + 0x2f) & ~0xf
+        sp -= 8
+        self.w64(sp, self.RET)
+        for i, v in enumerate(extra): self.w64(sp + 0x28 + 8 * i, v)
+        for r, v in zip([UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9], args[:4]):
+            self.mu.reg_write(r, v & 0xffffffffffffffff)
+        self.mu.reg_write(UC_X86_REG_RSP, sp)
+        old = getattr(self, 'thread_id', None)
+        if thread is not None: self.thread_id = thread
+        self.mu.emu_start(addr, self.RET, count=2_000_000_000)
+        self.thread_id = old
+        r = self.reg(UC_X86_REG_RAX)
+        self.mu.context_restore(saved)
+        return r
+
     # ---- imports
     def _imports(self):
         e = self
@@ -227,6 +248,9 @@ class Emu:
         # 1.6.0 自作プリセット: ファイルは e.vfs (path → bytes) に置く。フォルダは e.vdirs
         e.vfs = {}; e.vdirs = set(); e.vfiles_open = {}
         e.map_content = None; e.map_reads = []; e.image_sizes = {}  # 1.8.0: 本体の画像を CPU に読むときの中身
+        e.gpu_read = None      # 1.9.0: シェーダが書いた画像を CPU に読むとき、中身を作る関数 (replay.attach)
+        e.layer_effects = True  # 1.9.0: 「layer:番号+」(レイヤーの効果も反映) を使えるか
+        e.on_copy = None       # 1.9.0: 画像を写す呼び出しの中で呼ぶ関数 (dst, src)
         e.docs = 'C:\\Users\\emu\\Documents'
         INVALID = 0xffffffffffffffff
         def known_folder():
@@ -319,7 +343,7 @@ class Emu:
             'abort': stop, 'exit': stop, '_amsg_exit': stop,
             '_initterm': None,  # 下で差し替え
             'TlsAlloc': tls_alloc, 'TlsGetValue': tls_get, 'TlsSetValue': tls_set,
-            'GetCurrentThreadId': lambda: 1, 'GetCurrentProcessId': lambda: 1,
+            'GetCurrentThreadId': lambda: getattr(e, 'thread_id', None) or 1, 'GetCurrentProcessId': lambda: 1,
             'GetCurrentThread': lambda: 0xfffffffffffffffe, 'GetCurrentProcess': lambda: 0xffffffffffffffff,
             'CreateEventA': new_handle, 'CreateSemaphoreA': new_handle, 'AddVectoredExceptionHandler': new_handle,
             'GetModuleHandleW': lambda: e.base, 'VirtualQuery': vquery, 'VirtualProtect': vprotect,
@@ -382,6 +406,8 @@ class Emu:
                 ob = e.new_obj('buf', {'size': bw}); e.w64(e.arg(3), ob); return 0
             if idx == 5:  # CreateTexture2D(desc, init, out)
                 d = struct.unpack('<11I', e.mu.mem_read(e.arg(1), 44))
+                limit = getattr(e, 'texture_limit', 0)  # 1 枚がこのバイト数より大きいと、メモリ不足で作れないことにする (1.10.0)
+                if limit and d[0] * d[1] * (16 if d[4] == 2 else 8) > limit: return 0x8007000E
                 t = e.new_obj('tex', {'desc': list(d), 'w': d[0], 'h': d[1]}); e.w64(e.arg(3), t); return 0
             if idx in (7, 8):  # CreateSRV / CreateUAV (res, desc, out)
                 v = e.new_obj('srv' if idx == 7 else 'uav', {'res': e.arg(1)}); e.w64(e.arg(3), v); return 0
@@ -420,6 +446,11 @@ class Emu:
                     # 本体の画像を CPU に読む (1.8.0)。中身は map_content(role, w, h) → (h, w, 4) の float16
                     o2 = e.objs[res]; data = e.map_content(o2['from'], o2['w'], o2['h']).astype('<f2').tobytes()
                     buf = e.alloc(len(data)); e.mu.mem_write(buf, data); e.map_reads.append(o2['from'])
+                    out = e.arg(5); e.w64(out, buf); e.w32(out + 8, o2['w'] * 8); e.w32(out + 12, len(data)); return 0
+                if e.gpu_read and e.objs[res].get('from') == '':
+                    # シェーダが書いた画像を CPU に読む (1.9.0)。中身は、ここまでの記録を本当に動かして作る (replay.attach)
+                    o2 = e.objs[res]; data = e.gpu_read(res).astype('<f2').tobytes()
+                    buf = e.alloc(len(data)); e.mu.mem_write(buf, data); e.map_reads.append('gpu')
                     out = e.arg(5); e.w64(out, buf); e.w32(out + 8, o2['w'] * 8); e.w32(out + 12, len(data)); return 0
                 buf = e.objs[res].setdefault('map', e.alloc(max(size, 16)))
                 out = e.arg(5)
@@ -548,11 +579,29 @@ class Emu:
         elif t == 'file': self.w64(it + 16, self.new_wstr(v) if v else 0)
 
     def run_frame(self, settings, w=640, h=360, is_filter=False, time=1.25, index=0, effect_id=77):
+        self.passes = []; self.writer = {}; self.events = []; self.host_calls = []; self.trace = []
+        self.state = {'srv': {}, 'uav': {}, 'cs': 0, 'cb': 0}
+        self.resources = {}
+        video = self._make_video(settings, w, h, is_filter, time, index, effect_id)
+        self.log = []
+        self.call(self.proc, video)
+        return self.passes
+
+    def run_nested(self, settings, w=640, h=360, is_filter=False, time=1.25, index=0, effect_id=78, thread=None):
+        """画像を写す呼び出しの中 (on_copy) から、本体がこの DLL の描画をもう 1 度呼ぶ場面 (1.9.0)。
+        項目の値は書き換わったまま、外側の絵のテクスチャは作り直される (前のものの中身はもう当てにできない) とみなす"""
+        outer, outer_set = self.cur_img, set_image_data_ref[0]
+        video = self._make_video(settings, w, h, is_filter, time, index, effect_id)
+        self.nested_call(self.proc, video, thread=thread)
+        o = self.objs[outer]
+        self.cur_img = self.src_img = self.new_obj('tex', dict(o))
+        o['role'] = 'stale'
+        set_image_data_ref[0] = outer_set
+
+    def _make_video(self, settings, w, h, is_filter, time, index, effect_id):
         for n, v in self.defaults.items():
             if v is not None: self.set_item(n, v)
         for n, v in settings.items(): self.set_item(n, v)
-        self.passes = []; self.writer = {}; self.events = []; self.host_calls = []; self.trace = []
-        self.state = {'srv': {}, 'uav': {}, 'cs': 0, 'cb': 0}
         src = self.new_obj('tex', {'desc': [w, h, 1, 1, 10, 1, 0, 0, 0xa8, 0, 0], 'w': w, 'h': h, 'role': 'src'})
         self.cur_img = src
         self.src_img = src
@@ -579,12 +628,9 @@ class Emu:
                 self._st_gio = self.stub('get_image_object', lambda: self._get_obj())
                 self._st_grt = self.stub('get_image_resource_texture2d', lambda: self._get_res())
                 self._st_cir = self.stub('copy_image_resource', lambda: self._copy_res())
-            self.resources = {}
             self.w64(video + 64, self._st_gop); self.w64(video + 72, self._st_gio)
             self.w64(video + 152, self._st_grt); self.w64(video + 160, self._st_cir)
-        self.log = []
-        self.call(self.proc, video)
-        return self.passes
+        return video
 
 set_image_data_ref = [None]
 
@@ -608,8 +654,10 @@ def _get_res(self):
 def _copy_res(self):
     dst, src = self.wstr(self.arg(0)), self.wstr(self.arg(1))
     self.host_calls.append(('copy', dst, src))
+    if self.on_copy: self.on_copy(dst, src)
     if src.startswith('layer:'):
-        L = int(src[6:])
+        if src.endswith('+') and not self.layer_effects: return 0
+        L = int(src[6:].rstrip('+'))
         if L not in self.host_layers: return 0
         w, h = self.host_layers[L]
     elif src.startswith('image:'):

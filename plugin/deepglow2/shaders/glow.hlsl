@@ -45,10 +45,10 @@ cbuffer GlowParams : register(b0) {
                     // cs_composite: 1 = グローのみ, 4 = 補間なしで拡大, 8 = 筋を足す,
                     //               光条の線の数 (flags >> 6) & 7, 1 << 13 = 丸いグローを 3 次 B スプラインで拡大,
                     //               1 << 14 = 広い光を 3 次 B スプラインで拡大 (S11),
-                    //               ティント (flags >> 11) & 3: 0 = なし, 1 = オーバーレイ, 2 = カラー化
+                    //               ティント (flags >> 11) & 3: 0 = なし, 1 = オーバーレイ, 2 = カラー化, 3 = ソフトライト (1.9.0)
                     //               合成モード (flags >> 15) & 3: 0 = 加算, 1 = スクリーン, 2 = 比較(明)
                     //               1 << 17 = グローの入力を表示, 1 << 18 = アンマルチしない,
-                    //               トーンマッピング (flags >> 19) & 3, 1 << 21 = ディザ,
+                    //               1 << 21 = ディザ (トーンマッピングは out_p.x。1.9.0),
                     //               1 << 22 = レンズダート, 1 << 23 = レンズダートは自動生成
                     // cs_warp: 16 = 追加のしきい値, 32 = 瞬き (tw_a, tw_b) (S11)
                     // cs_shine: 16 = 追加のしきい値 (p0.x, p0.y) (S13)
@@ -132,6 +132,11 @@ cbuffer GlowParams : register(b0) {
     // S16: cs_prefilter はこの範囲 [キャンバスの px] の外を書かない。
     // 光の元を他の処理 (光芒・光条・筋) が読まず、外が全部 0 のときだけ C++ が狭める。既定は全体
     float4 wr;
+    // 1.9.0: cs_composite: (トーンマッピングの種類, 強さ 0〜1, レンズダートを光の色に染める 0〜1,
+    //                       確認用の表示 0 = なし, 4 = レンズダートの画像, 5 = レンズダートの範囲, 6 = レンズダートの光だけ)
+    float4 out_p;
+    // 1.9.0: cs_composite: レンズダートの (範囲の露出の倍率, 1 / 範囲のガンマ, 端を繰り返す 1 / 0, 範囲の調整をする 1 / 0)
+    float4 dirt_q;
 };
 
 bool in_rect(uint2 id, float4 r) {
@@ -514,8 +519,29 @@ void cs_upcombine(uint3 id : SV_DispatchThreadID) {
     out0[id.xy] = float4(cap3(s), 0.0);
 }
 
+// AgX (1.9.0): 明るい色ほど、色相を保ったまま自然に白へ抜ける。行列と曲線の近似は Benjamin Wrensch の
+// 「Minimal AgX Implementation」(MIT License。third_party/agx/LICENSE.txt) の値。入力の原色のリニアで計算する
+float3 agx(float3 x) {
+    float3 c = max(from_work(x), 0.0);
+    c = float3(dot(float3(0.842479062253094, 0.0784335999999992, 0.0792237451477643), c),
+               dot(float3(0.0423282422610123, 0.878468636469772, 0.0791661274605434), c),
+               dot(float3(0.0423756549057051, 0.0784336, 0.879142973793104), c));
+    c = saturate((log2(max(c, 1e-10)) + 12.47393) / 16.5);  // -12.47393 〜 4.026069 段を 0〜1 に
+    float3 c2 = c * c, c4 = c2 * c2;
+    c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - 0.00232;
+    c = float3(dot(float3(1.19687900512017, -0.0980208811401368, -0.0990297440797205), c),
+               dot(float3(-0.0528968517574562, 1.15190312990417, -0.0989611768448433), c),
+               dot(float3(-0.0529716355144438, -0.0980434501171241, 1.15107367264116), c));
+    return to_work(pow(max(c, 0.0), 2.2));  // 表示の値 → リニア
+}
+
+// John Hable の曲線 (Uncharted 2)
+float3 hable(float3 x) { return (x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06) - 0.02 / 0.3; }
+
 // トーンマッピング (リニアの光)。1 = ソフト: 0.8 までそのまま、上を 1 へなめらかに丸める
 // 2 = フィルミック (ACES の近似)、3 = シネマ: 明るさで丸めて、とても明るい所ほど白に抜ける
+// 1.9.0: 4 = ラインハルト、5 = ラインハルト 2 (4.0 が白になる)、6 = ハブル (白 11.2)、7 = AgX、
+//        8 = 彩度を抑える: 明るい所ほど色を抜く (明るさは変えない。どれだけ抜くかは強さ)
 float3 tonemap(float3 x, int mode) {
     x = max(x, 0.0);
     if (mode == 1) {
@@ -523,7 +549,12 @@ float3 tonemap(float3 x, int mode) {
         return (x <= k) ? x : k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k)));
     }
     if (mode == 2) return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    if (mode == 4) return x / (1.0 + x);
+    if (mode == 5) return saturate(x * (1.0 + x / 16.0) / (1.0 + x));
+    if (mode == 6) return saturate(hable(2.0 * x) / hable(11.2).x);
+    if (mode == 7) return agx(x);
     float l = luma_work(x);
+    if (mode == 8) return lerp(x, l.xxx, saturate(l) * out_p.y);
     if (l <= 1e-6) return x;
     const float kc = 0.6;
     float lt = (l <= kc) ? l : kc + (1.0 - kc) * (1.0 - exp(-(l - kc) / (1.0 - kc)));
@@ -531,6 +562,20 @@ float3 tonemap(float3 x, int mode) {
     return lerp(c, lt.xxx, saturate((l - 0.8) / 2.0));
 }
 
+// 計算のリニアの光を、トーンマッピングして入力の値にする。強さ (1.9.0) は、かける前 (1 で切った値) と後を表示の値で混ぜる
+float3 tone_encode(float3 x, int mode) {
+    float3 t = encode_w(tonemap(x, mode));
+    if (mode != 8 && out_p.y < 1.0) t = lerp(min(encode_w(x), 1.0), t, out_p.y);
+    return t;
+}
+
+// ソフトライト (1.9.0): 光 g に色 c を重ねる (どちらも入力の値。core の softlight_value と同じ)。1 を超える分はそのまま足す
+float3 soft_light(float3 g, float3 c) {
+    float3 m = min(g, 1.0);
+    float3 d = (m <= 0.25) ? ((16.0 * m - 12.0) * m + 4.0) * m : sqrt(m);
+    float3 r = (c <= 0.5) ? m - (1.0 - 2.0 * c) * m * (1.0 - m) : m + (2.0 * c - 1.0) * (d - m);
+    return r + (g - m);
+}
 
 // 自動生成のレンズダート (0〜1)。3 つの大きさの、ぼやけた丸い汚れ (ほこり・水滴の跡) と薄いむら。
 // x: キャンバス中心からの位置 (px)、size: いちばん大きい粒の間隔 (px)、seed: 模様の種
@@ -606,6 +651,35 @@ float shine_mura(float2 xy) {
     return n / tot;
 }
 
+// レンズダートの画像 (計算のリニア。乗算済みのまま = 透明な所は 0 = 汚れなし)。画像ファイル・別のレイヤー
+float3 dirt_image(float2 xy) {
+    float2 uv = layer_uv(xy, dirt_m, dirt_c, dirt_s);
+    if (dirt_q.z > 0.5) {
+        // 端を繰り返す (1.9.0): 鏡のように折り返す。画像の外の 0 と混ざらないよう、端は半画素内側まで
+        uv = 1.0 - abs(frac(uv * 0.5) * 2.0 - 1.0);
+        uv = clamp(uv, 0.5 * dirt_s.xy, 1.0 - 0.5 * dirt_s.xy);
+    }
+    float3 d = decode_w(tex4.SampleLevel(lin_border, uv, 0).rgb);
+    if ((flags & (1 << 24)) != 0) d *= twinkle_field(xy);  // 画像は場所ごとに瞬く
+    return d;
+}
+float3 dirt_pattern(float2 xy) {
+    float3 d;
+    if ((flags & (1 << 23)) != 0) d = procedural_dirt(xy + 0.5 - dirt_c.xy, dirt_p.z, dirt_p.y, (flags & (1 << 24)) != 0).xxx;
+    else d = dirt_image(xy);
+    return d;
+}
+
+// レンズダートが出る範囲 = 広い光 (外側の段)。u0 = 段 0 の px
+float3 dirt_matte(float2 u0) {
+    float2 wuv = u0 * p1.xy + p1.zw;  // 広い光の段の uv
+    float3 wide = (((flags & (1 << 14)) != 0) ? sample_bspline(tex5, wuv, tex_sz.zw) : tex5.SampleLevel(lin_border, wuv, 0).rgb) * p0.z;
+    // 1.9.0: 光の色に染める 100% (初期値) = 光の色ごと、0% = 光の明るさだけ (汚れの画像の色がそのまま出る)
+    if (out_p.z < 1.0) wide = lerp(luma_work(wide).xxx, wide, out_p.z);
+    if (dirt_q.w > 0.5) wide = cap3(pow(max(wide * dirt_q.x, 0.0), dirt_q.y));
+    return wide;
+}
+
 // 光条の線 i を、その作業空間から読む (S11: 足し合わせのパスを使わず、合成で直接読む)
 float3 ray_line(Texture2D<float4> t, int i, float2 xy) {
     float2 u0 = layer_uv(xy, ray_m[i], ray_c[i], float4(1.0, 1.0, 0.0, 0.0));
@@ -628,6 +702,15 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
     // グローは層の作業空間 (縦横比・角度・ダウンサンプリング) から読む。変換なしなら画素中心をそのまま読む
     // 段の uv = 段 0 の px × l0_s.xy + l0_s.zw (段は作業空間の中心に揃えてある)
     float2 u0 = layer_uv(float2(id.xy), l0_m, l0_c, float4(1.0, 1.0, 0.0, 0.0));
+    int show = (int)out_p.w;  // 確認用の表示 (1.9.0)
+    if (show == 4 || show == 5) {
+        // レンズダートの画像 (プラグインが受け取った汚れそのもの) / 範囲 (汚れに掛ける光)。黒の上に見せる
+        float3 v = float3(0.0, 0.0, 0.0);
+        if (show == 4) v = dirt_pattern(float2(id.xy));
+        else if ((flags & (1 << 22)) != 0) v = dirt_matte(u0);
+        out0[id.xy] = float4(cap3(encode_w(v)), 1.0);
+        return;
+    }
     float2 uv = u0 * l0_s.xy + l0_s.zw;
     float3 glow;
     if ((flags & (1 << 10)) != 0) {
@@ -649,6 +732,8 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
             float3 g = encode_w(glow);
             float3 c = encode_w(tint.rgb);
             t = decode_w((g < 0.5) ? 2.0 * g * c : 1.0 - 2.0 * (1.0 - g) * (1.0 - c));
+        } else if (tint_mode == 3) {
+            t = decode_w(soft_light(encode_w(glow), saturate(encode_w(tint.rgb))));  // ソフトライト (1.9.0)
         } else {
             // カラー化: 光の明るさ (輝度) はそのままで、色をティント色にする
             t = tint.rgb * (luma_work(glow) / max(luma_work(tint.rgb), 1e-5));
@@ -678,19 +763,10 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
         float f = lerp(1.0, 3.0 * n * n, saturate(shine_c.z));
         glow += max(sh, 0.0) * f * shine_color.rgb;
     }
+    if (show == 6) glow = float3(0.0, 0.0, 0.0);  // レンズダートの光だけを見る (1.9.0)
     if ((flags & (1 << 22)) != 0) {
         // レンズダート: 広い光 (外側の段) にダートの模様を掛けて足す。光が届いた所だけにレンズの汚れが浮かぶ
-        float2 wuv = u0 * p1.xy + p1.zw;  // 広い光の段の uv
-        float3 wide = (((flags & (1 << 14)) != 0) ? sample_bspline(tex5, wuv, tex_sz.zw) : tex5.SampleLevel(lin_border, wuv, 0).rgb) * p0.z;
-        float3 d;
-        if ((flags & (1 << 23)) != 0) {
-            d = procedural_dirt(float2(id.xy) + 0.5 - dirt_c.xy, dirt_p.z, dirt_p.y, (flags & (1 << 24)) != 0).xxx;
-        } else {
-            float4 im = tex4.SampleLevel(lin_border, layer_uv(float2(id.xy), dirt_m, dirt_c, dirt_s), 0);
-            d = decode_w(im.rgb);  // 乗算済みのまま (透明な所は 0 = 汚れなし)
-            if ((flags & (1 << 24)) != 0) d *= twinkle_field(float2(id.xy));  // 画像は場所ごとに瞬く
-        }
-        glow += wide * d * dirt_p.x;
+        glow += dirt_matte(u0) * dirt_pattern(float2(id.xy)) * dirt_p.x;
     }
     // 位置マスク (出た光に掛けるとき) と光の出る範囲 (S10)
     glow *= position_mask(float2(id.xy));
@@ -700,29 +776,32 @@ void cs_composite(uint3 id : SV_DispatchThreadID) {
     // 出力 (S6): 合成モード・元画像の不透明度・トーンマッピング・アンマルチ・ディザ
     bool glow_only = (flags & 1) != 0;
     int blend = (flags >> 15) & 3;  // 0 = 加算, 1 = スクリーン, 2 = 比較(明)
-    int tm = (flags >> 19) & 3;     // 0 = なし, 1 = ソフト, 2 = フィルミック, 3 = シネマ
+    int tm = (int)out_p.x;          // トーンマッピング (0 = なし。種類は tonemap の説明)
     float4 b = base * p0.x;         // 元画像の不透明度 (乗算済みなので全体に掛ける)
     if ((flags & (1 << 30)) != 0) {
         // 元画像もちらつかせる: 色をリニアで p0.w 倍 (ネオン管そのものが暗くなる)。不透明度は変えない
         b.rgb = enc(dec(b.rgb) * p0.w);
     }
-    float3 e;
-    if (glow_only) {
-        // グローのみ: 光を入力の色空間の値にする (黒の上に置くと光そのものになる)
-        e = encode_w((tm != 0) ? tonemap(glow, tm) : glow);
-    } else if (blend == 0) {
-        // 加算: 計算のリニアで足し、光が無い所は元画像とまったく同じになるよう「増えた分」だけを足す。
-        // トーンマッピングは元画像 + 光 にかけて、増えた分 (光の肩の丸まり方) だけに効かせる。
-        // 元画像は「黒の上に重ねた見た目」(乗算済みの値そのもの) をリニアにする。色を α で割ってから
-        // リニアにすると、文字の縁 (半透明) だけ足し方が足りず、内側と外側より暗い筋になる (S6 の実機で発見)
-        float3 sl = decode_w(b.rgb);
-        if (tm != 0) e = b.rgb + (encode_w(tonemap(sl + glow, tm)) - encode_w(tonemap(sl, tm)));
-        else e = b.rgb + (encode_w(sl + glow) - encode_w(sl));
+    // 加算: 計算のリニアで足し、光が無い所は元画像とまったく同じになるよう「増えた分」だけを足す。
+    // トーンマッピングは元画像 + 光 にかけて、増えた分 (光の肩の丸まり方) だけに効かせる。
+    // 元画像は「黒の上に重ねた見た目」(乗算済みの値そのもの) をリニアにする。色を α で割ってから
+    // リニアにすると、文字の縁 (半透明) だけ足し方が足りず、内側と外側より暗い筋になる (S6 の実機で発見)
+    bool add = !glow_only && blend == 0;
+    float3 sl = float3(0.0, 0.0, 0.0), g0 = float3(0.0, 0.0, 0.0), g;
+    if (add) sl = decode_w(b.rgb);
+    float3 lit = add ? sl + glow : glow;
+    [branch] if (tm != 0) {
+        g = tone_encode(lit, tm);
+        [branch] if (add) g0 = tone_encode(sl, tm);
     } else {
-        // スクリーン (1.0 で頭打ち) / 比較(明): 表示の値で重ねる
-        float3 g = encode_w((tm != 0) ? tonemap(glow, tm) : glow);
-        e = (blend == 1) ? b.rgb + saturate(g) * (1.0 - saturate(b.rgb)) : max(b.rgb, g);
+        g = encode_w(lit);
+        [branch] if (add) g0 = encode_w(sl);
     }
+    float3 e;
+    if (glow_only) e = g;               // グローのみ: 光を入力の色空間の値にする (黒の上に置くと光そのものになる)
+    else if (add) e = b.rgb + (g - g0);
+    else if (blend == 1) e = b.rgb + saturate(g) * (1.0 - saturate(b.rgb));  // スクリーン (1.0 で頭打ち)。表示の値で重ねる
+    else e = max(b.rgb, g);             // 比較(明)
     if ((flags & (1 << 21)) != 0) {
         // ディザ: 光で増えた所だけに ±1/255 の三角分布のノイズ (8bit に書き出したときの縞を防ぐ)
         float inc = saturate((max3(e) - max3(glow_only ? float3(0.0, 0.0, 0.0) : b.rgb)) * 255.0);

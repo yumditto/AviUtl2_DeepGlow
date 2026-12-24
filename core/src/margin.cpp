@@ -1,5 +1,6 @@
 // オブジェクトの余白 (1.8.2)。考え方は glow_plan.hpp の「余白」
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <vector>
@@ -35,6 +36,7 @@ struct Reach {
     double gain = 0.0;     // 段の重みに掛ける強さ
     double px[2] = {1, 1}; // 作業空間の 1 画素の、キャンバスの (x, y) 方向の広がり (px)
     int levels = 0;        // 見積もる段の数 (絞りの形にする段は別に数える)
+    const std::vector<std::array<float, 3>>* weights = nullptr;  // 段の重み
 };
 
 std::vector<Reach> reaches(const GlowPlan& p, const GlowSettings& s, double dirt) {
@@ -48,10 +50,13 @@ std::vector<Reach> reaches(const GlowPlan& p, const GlowSettings& s, double dirt
         r.px[0] = std::hypot(static_cast<double>(l.warp.b[0]), static_cast<double>(l.warp.b[1]));
         r.px[1] = std::hypot(static_cast<double>(l.warp.b[2]), static_cast<double>(l.warp.b[3]));
         r.levels = std::min(levels, l.levels());
+        r.weights = &l.weights_rgb;
         out.push_back(r);
     };
     const double extra = 1.0 + dirt * std::max(finite_or(s.hints.dirt, 0.0), 0.0);
     add(p.main, finite_or(s.hints.gain, 1.0) * extra, p.iris.enabled ? p.iris.level : kMaxLevels);
+    // 絞りの重なりの数を決めたときは、内側の段の重みが違う (1.10.0)
+    if (p.iris.enabled && !p.iris.inner.empty() && !out.empty()) out.back().weights = &p.iris.inner;
     add(p.streak, s.streak.gain, kMaxLevels);
     for (const auto& r : p.rays) add(r, s.rays.gain, kMaxLevels);
     return out;
@@ -75,7 +80,7 @@ double light_of(const std::vector<Reach>& layers, const GlowSettings& s, Size sr
     for (const Reach& r : layers) {
         for (int i = 0; i < r.levels; ++i) {
             const auto ui = static_cast<std::size_t>(i);
-            const auto& w = r.layer->weights_rgb[ui];
+            const auto& w = (*r.weights)[ui];
             const double light = std::max({w[0], w[1], w[2]}) * r.gain;
             if (!(light > 0.0)) continue;
             const double sg = spread.sigma * std::ldexp(r.px[axis], i);
@@ -95,7 +100,7 @@ double soft_reach(const std::vector<Reach>& layers, const GlowSettings& s, Size 
     double reach = 0.0;
     for (const Reach& r : layers) {
         for (int i = 0; i < r.levels; ++i) {
-            const auto& w = r.layer->weights_rgb[static_cast<std::size_t>(i)];
+            const auto& w = (*r.weights)[static_cast<std::size_t>(i)];
             if (!(std::max({w[0], w[1], w[2]}) > 0.0f)) continue;
             // unshift の逆: ずらした後に届く所
             const double pos = r.layer->level_pos[static_cast<std::size_t>(i)];
@@ -109,7 +114,7 @@ double soft_reach(const std::vector<Reach>& layers, const GlowSettings& s, Size 
 
 // 絞りの形の光 (はっきり終わる) が届く距離 (px)
 double iris_end(const GlowPlan& p, const GlowSettings& s, Size src, int axis) {
-    if (!p.iris.enabled) return 0.0;
+    if (p.iris.bands.empty() && p.iris.steps.empty()) return 0.0;  // 絞りの形の光が無い
     // 核の届く範囲 + 段 j へ縮める・段 j から拡大するときのにじみ。色収差は、いちばん外側の段の位置 1 でずれるとみなす
     const double half = 0.5 * length_of(src, axis) + source_out(s);
     const float* b = p.main.warp.b;
@@ -155,6 +160,33 @@ double colorize_boost(const ColorSpace& cs, const Rgb& tint, double strength) {
     const double y = cs.luma_w[0] * tint.r + cs.luma_w[1] * tint.g + cs.luma_w[2] * tint.b;
     const double k = std::max({tint.r, tint.g, tint.b}) / std::max(y, 1e-5);
     return 1.0 + std::clamp(finite_or(strength, 1.0), 0.0, 1.0) * std::max(finite_or(k, 1.0) - 1.0, 0.0);
+}
+
+double softlight_value(double m, double c) {
+    if (c <= 0.5) return m - (1.0 - 2.0 * c) * m * (1.0 - m);
+    const double d = m <= 0.25 ? ((16.0 * m - 12.0) * m + 4.0) * m : std::sqrt(m);
+    return m + (2.0 * c - 1.0) * (d - m);
+}
+
+double softlight_boost(const ColorSpace& cs, const Rgb& tint, double strength) {
+    // 暗い光は、明るい色で最大 4 倍の値になる
+    const Rgb t = cs_from_work(cs, tint);
+    const double c = std::clamp(cs_encode(cs, std::max({t.r, t.g, t.b})), 0.0, 1.0);
+    const double k = cs_decode(cs, softlight_value(std::min(cs_encode(cs, kCutLight), 1.0), c)) / kCutLight;
+    return 1.0 + std::clamp(finite_or(strength, 1.0), 0.0, 1.0) * std::max(finite_or(k, 1.0) - 1.0, 0.0);
+}
+
+double dirt_boost(double strength, double exposure, double gamma, double cut) {
+    const double s = std::max(finite_or(strength, 0.0), 0.0), e = std::exp2(std::clamp(finite_or(exposure, 0.0), -20.0, 20.0));
+    const double g = std::clamp(finite_or(gamma, 1.0), 0.05, 20.0);
+    if (g == 1.0 || !(s > 0.0) || !(cut > 0.0)) return s * e;
+    // L + 0.5 s (L e)^(1/g) = cut を解く (左辺は L について増えるだけ)。桁が大きく違うことがあるので、指数で二分する
+    double lo = -300.0, hi = 0.0;  // L = cut × 2^x
+    for (int i = 0; i < 80; ++i) {
+        const double x = 0.5 * (lo + hi), l = cut * std::exp2(x);
+        (l + 0.5 * s * std::pow(l * e, 1.0 / g) > cut ? hi : lo) = x;
+    }
+    return 2.0 * (std::exp2(-lo) - 1.0);
 }
 
 Margin fit_margin(const GlowPlan& base, const GlowSettings& s, Size src, int full, double amount) {

@@ -264,3 +264,44 @@ TEST_CASE("余白の判定に使う光: 色空間とティント (1.8.2)") {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     CHECK(std::isfinite(overlay_boost(srgb, {nan, nan, nan}, nan)) && std::isfinite(colorize_boost(srgb, {nan, 0, 0}, nan)));
 }
+
+TEST_CASE("余白の判定に使う光: ソフトライト (1.9.0)") {
+    // 灰色 (0.5) は変えない、黒は暗く、白は明るくする。0〜1 からはみ出さず、光が強いほど強い
+    for (double m = 0.0; m <= 1.0; m += 1.0 / 64) {
+        CHECK(std::fabs(softlight_value(m, 0.5) - m) < 1e-12);
+        CHECK(softlight_value(m, 0.0) <= m && softlight_value(m, 1.0) >= m);
+        for (double c : {0.0, 0.2, 0.5, 0.7, 1.0}) {
+            const double v = softlight_value(m, c);
+            CHECK(v >= 0.0 && v <= 1.0);
+            CHECK(softlight_value(std::min(m + 1.0 / 64, 1.0), c) >= v);
+        }
+    }
+    const ColorSpace srgb;
+    const Rgb white{1, 1, 1}, black{0, 0, 0};
+    const double k = softlight_boost(srgb, white, 1.0);
+    CHECK(k > 3.5 && k <= 4.5);
+    CHECK(softlight_boost(srgb, white, 0.0) == 1.0);
+    CHECK(softlight_boost(srgb, black, 1.0) == 1.0);
+    CHECK(std::isfinite(softlight_boost(srgb, {std::nan(""), 0, 0}, std::nan(""))));
+}
+
+TEST_CASE("余白の判定に使う光: レンズダートの範囲の露出とガンマ (1.9.0)") {
+    // 初期値は強さそのもの (1.8.2 と同じ)
+    CHECK(dirt_boost(1.0, 0.0, 1.0, kCutLight) == 1.0);
+    CHECK(dirt_boost(3.5, 0.0, 1.0, kCutLight) == 3.5);
+    CHECK(dirt_boost(1.0, 2.0, 1.0, kCutLight) == 4.0);
+    CHECK(dirt_boost(0.0, 5.0, 3.0, kCutLight) == 0.0);
+    // ガンマを変えたとき: ちょうど cut になる光 L で、丸いグロー + 汚れ (模様 0.5) = cut
+    for (double s : {0.3, 1.0, 10.0})
+        for (double e : {-3.0, 0.0, 4.0})
+            for (double g : {0.2, 0.7, 1.5, 5.0}) {
+                const double b = dirt_boost(s, e, g, kCutLight);
+                CHECK(b >= 0.0 && std::isfinite(b));
+                const double l = kCutLight / (1.0 + 0.5 * b);
+                const double total = l + 0.5 * s * std::pow(l * std::exp2(e), 1.0 / g);
+                CHECK(std::fabs(total / kCutLight - 1.0) < 1e-6);
+            }
+    // ガンマ 1 の近くで飛ばない
+    CHECK(std::fabs(dirt_boost(2.0, 1.0, 1.0001, kCutLight) - 4.0) < 0.02);
+    CHECK(std::isfinite(dirt_boost(std::nan(""), std::nan(""), std::nan(""), kCutLight)));
+}

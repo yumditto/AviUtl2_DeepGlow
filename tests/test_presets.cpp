@@ -16,7 +16,7 @@ TEST_CASE("presets: 11 種類、1 つ目は標準で空、同じキーを 2 回�
         for (const auto& v : x.values) CHECK(keys.insert(v.key).second);
     }
     CHECK(preset_reset_groups().size() == 5);
-    CHECK(preset_reset_items().size() == 5);
+    CHECK(preset_reset_items().size() == 6);
 }
 
 TEST_CASE("presets: 名前は元の意味のカタカナ英語 (1.4.7)。選択肢の値 0〜10 の並びは 1.4.0 と同じ") {

@@ -19,7 +19,7 @@ NEW = os.environ.get('LUMINA_NEW', 'build-mingw/plugin/LuminousGlow.auf2')
 
 
 def parse_cb(cb):
-    b = cb + b'\0' * max(0, 1184 - len(cb))
+    b = cb + b'\0' * max(0, 2320 - len(cb))
     i4 = lambda o: struct.unpack('<4i', b[o:o + 16])
     f4 = lambda o: struct.unpack('<4f', b[o:o + 16])
     p = {'fft': i4(0), 'area': i4(16), 'flags': i4(32), 'rect': i4(48), 'shape': f4(64), 'phase': f4(80), 'energy': f4(96),
@@ -28,13 +28,20 @@ def parse_cb(cb):
     p['band_b'] = [f4(416 + 16 * k) for k in range(16)]
     p['band_d'] = [f4(672 + 16 * k) for k in range(16)]
     p['band_f'] = [f4(928 + 16 * k) for k in range(16)]  # 1.5.1 輪郭のくっきり
+    # 1.10.0: 重なりの数を決めた形と、細かい段での計算
+    p['step_a'] = [f4(1184 + 16 * k) for k in range(32)]
+    p['step_f'] = [f4(1696 + 16 * k) for k in range(32)]
+    p.update(line_in=i4(2208), line_out=i4(2224), fine=f4(2240), map=f4(2256), mid=f4(2272), uv1=f4(2288), uv2=f4(2304))
     return p
 
 
-def kernel(p):
-    """iris.hlsl の kernel_pixel と同じ式 (倍精度)。戻り値 (2R+1, 2R+1, 3)、中心が [R, R]"""
+def kernel(p, span=None, m=(1.0, 0.0, 0.0, 1.0)):
+    """iris.hlsl の kernel_pixel と同じ式 (倍精度)。戻り値 (2R+1, 2R+1, 3)、中心が [R, R]。
+    span = (左, 右, 上, 下) なら、中心からその範囲だけ (中心は [上, 左])。m = 画素のずれ → 形を測るときのずれ"""
     R = p['area'][2]
+    left, right, up, down = span or (R, R, R, R)
     nb = p['area'][3]
+    ns = int(p['edge'][1])
     sector, apothem, scale, rnd = p['shape']
     phase = p['phase'][0]
     def at(x, y):
@@ -52,24 +59,33 @@ def kernel(p):
                 k[..., c] += np.maximum(inv - p['band_b'][i][c], 0.0) * p['band_d'][i][c]
                 if p['edge'][0] > 0.5:  # 輪郭のくっきり (1.5.1): 帯の外側の大きさ ρ1 の平らな形
                     k[..., c] += np.where(rn * rn * p['band_b'][i][c] < 1.0, p['band_f'][i][c], 0.0)
+        for i in range(ns):  # 数を決めて重ねる形 (1.10.0)
+            for c in range(3):
+                k[..., c] += np.where(rn * rn * p['step_a'][i][c] < 1.0, p['step_f'][i][c], 0.0)
         return k
-    y, x = np.mgrid[-R:R + 1, -R:R + 1].astype(np.float64)
-    k = at(x, y)
-    near = np.hypot(x, y) < 6.0
-    if p['edge'][0] > 0.5:  # 輪郭のくっきりの平らな形の縁も 4x4 で平均 (シェーダと同じ)
-        r0 = np.hypot(x, y)
-        u = (np.arctan2(y, x) - p['phase'][0]) / p['shape'][0]
+    y, x = np.mgrid[-up:down + 1, -left:right + 1].astype(np.float64)
+    mx, my = lambda x, y: m[0] * x + m[1] * y, lambda x, y: m[2] * x + m[3] * y
+    k = at(mx(x, y), my(x, y))
+    near = np.hypot(mx(x, y), my(x, y)) < 6.0
+    if p['edge'][0] > 0.5 or ns > 0:  # 輪郭のくっきりの平らな形の縁も 4x4 で平均 (シェーダと同じ)
+        r0 = np.hypot(mx(x, y), my(x, y))
+        u = (np.arctan2(my(x, y), mx(x, y)) - p['phase'][0]) / p['shape'][0]
         u -= np.floor(u)
         b = (1.0 - p['shape'][3]) * p['shape'][1] / np.cos((u - 0.5) * p['shape'][0]) + p['shape'][3]
         rn = np.where(r0 > 0, r0 * p['shape'][2] / b, 0.0)
-        for i in range(p['area'][3]):
+        for i in range(nb):
             for c in range(3):
                 if p['band_f'][i][c] > 0: near |= np.abs(rn - 1.0 / np.sqrt(p['band_b'][i][c])) < 2.5
-    acc = np.zeros_like(k)
+        for i in range(ns):
+            for c in range(3):
+                if p['step_f'][i][c] > 0: near |= np.abs(rn - 1.0 / np.sqrt(p['step_a'][i][c])) < 2.5
+    xn, yn = x[near], y[near]  # 縁の画素だけを 16 点で
+    acc = np.zeros((len(xn), 3))
     for a in range(4):
         for bb in range(4):
-            acc += at(x + (bb + 0.5) / 4 - 0.5, y + (a + 0.5) / 4 - 0.5)
-    k[near] = acc[near] / 16.0
+            sx, sy = xn + (bb + 0.5) / 4 - 0.5, yn + (a + 0.5) / 4 - 0.5
+            acc += at(mx(sx, sy), my(sx, sy))
+    k[near] = acc / 16.0
     return k
 
 
@@ -144,6 +160,12 @@ if __name__ == '__main__':
         ({'グロー::種類': 2, '半径': 50.0, '絞り::羽根の数': 3.0, '絞り::回転': 40.0, '絞り::輪郭のくっきり': 70.0}, dict(w=240, h=160)),
         ({'グロー::種類': 2, '半径': 120.0, '半径の倍率R': 1.5, '半径の倍率B': 0.6, '絞り::輪郭のくっきり': 60.0}, dict(w=256, h=256, is_filter=True)),
         ({'グロー::種類': 2, '半径': 150.0, '色収差': 3, '色収差のずれ': 15.0, 'レンズダート::種類': 1, '絞り::輪郭のくっきり': 50.0}, dict(w=300, h=200, is_filter=True)),
+        # 重なりの数 (1.10.0)
+        ({'グロー::種類': 2, '半径': 100.0, '絞り::輪郭のくっきり': 100.0, '絞り::重なりの数': 5.0}, dict(w=320, h=200, is_filter=True)),
+        ({'グロー::種類': 2, '半径': 160.0, '絞り::輪郭のくっきり': 60.0, '絞り::重なりの数': 15.0, '絞り::重なりの間隔': 0.0}, dict(w=400, h=240)),
+        ({'グロー::種類': 2, '半径': 120.0, '半径の倍率R': 1.5, '半径の倍率B': 0.6, '絞り::輪郭のくっきり': 50.0, '絞り::重なりの数': 32.0,
+          '絞り::重なりの間隔': 100.0, 'レンズダート::種類': 1}, dict(w=256, h=256, is_filter=True)),
+        ({'グロー::種類': 2, '半径': 80.0, '絞り::重なりの数': 1.0, '縦横比': 1.4, '角度': 20.0}, dict(w=240, h=160)),
     ]
     cases = list(fixed)
     for i in range(max(0, n - len(fixed))):

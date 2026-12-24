@@ -1,4 +1,6 @@
 // 絞りの形を画像から作る (1.8.0) のテスト
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 
@@ -210,4 +212,100 @@ TEST_CASE("iris_shape: 大きい画像の中の小さい形も細かく読む") 
     CHECK(m.width >= 250 && m.width <= kIrisMaskSize);
     const auto s = make_iris_shape(iris_polar(m), 0.0);
     CHECK(near(s.reach, iris_circumradius(5, 0.0), 0.03));
+}
+
+TEST_CASE("iris_shape: 形の取り方 (1.9.0)。明るさは輝度の濃淡、不透明度は色によらない形") {
+    using C = std::array<float, 4>;
+    // 左半分が明るく (リニアで 1)、右半分が暗い (リニアで約 0.21) 円。周りは透明
+    const auto color = [](int x, int y) {
+        if (std::hypot(x + 0.5 - 60.0, y + 0.5 - 60.0) >= 40.0) return C{0, 0, 0, 0};
+        const float v = x < 60 ? 1.0f : 0.5f;
+        return C{v, v, v, 1};
+    };
+    const auto get = [&](IrisMaskSource source) {
+        return iris_mask_from_image(120, 120, [&](int y, float* row) {
+            for (int x = 0; x < 120; ++x) {
+                const C c = color(x, y);
+                std::copy(c.begin(), c.end(), row + x * 4);
+            }
+        }, source);
+    };
+    const auto at = [](const IrisMask& m, int x, int y) { return static_cast<double>(m.value[static_cast<std::size_t>(y * m.width + x)]); };
+    const auto a = get(IrisMaskSource::Auto), l = get(IrisMaskSource::Brightness), t = get(IrisMaskSource::Alpha);
+    CHECK(a.value == t.value);  // 透けている所がある画像の「自動」は不透明度
+    CHECK(near(at(t, 40, 60), 1.0, 1e-6) && near(at(t, 80, 60), 1.0, 1e-6));
+    CHECK(near(at(l, 40, 60), 1.0, 1e-4) && near(at(l, 80, 60), 0.214, 1e-3));
+    CHECK(at(l, 5, 5) == 0.0 && at(t, 5, 5) == 0.0);
+    // 明るさは、いちばん明るい所を 1 にする (暗い灰色だけの形も、同じ大きさの形になる)
+    const auto dim = iris_mask_from_image(50, 50, [](int y, float* row) {
+        for (int x = 0; x < 50; ++x)
+            for (int k = 0; k < 4; ++k) row[x * 4 + k] = k == 3 ? 1.0f : (x > 10 && x < 40 && y > 10 && y < 40 ? 0.2f : 0.0f);
+    }, IrisMaskSource::Brightness);
+    CHECK(!dim.empty() && near(at(dim, 25, 25), 1.0, 1e-6) && at(dim, 5, 5) == 0.0);
+    // 真っ黒な画像の「明るさ」、完全に透明な画像の「不透明度」からは形を取り出せない
+    const auto flat = [](float rgb, float alpha, IrisMaskSource source) {
+        return iris_mask_from_image(20, 20, [=](int, float* row) {
+            for (int x = 0; x < 20; ++x)
+                for (int k = 0; k < 4; ++k) row[x * 4 + k] = k == 3 ? alpha : rgb;
+        }, source);
+    };
+    CHECK(flat(0.0f, 1.0f, IrisMaskSource::Brightness).empty());
+    CHECK(flat(0.0f, 0.0f, IrisMaskSource::Alpha).empty());
+    // 全体が同じ不透明の画像も「不透明度」なら四角い形になる (レイヤーの図形の四角など)
+    CHECK(!flat(1.0f, 1.0f, IrisMaskSource::Alpha).empty());
+    CHECK(flat(1.0f, 1.0f, IrisMaskSource::Auto).empty());
+}
+
+TEST_CASE("iris_shape: レイヤーに置いた四角形の図形 (全体が同じ色で不透明) は、四角の形になる (1.9.0)") {
+    const auto mask = [](float rgb, float alpha, bool plain_is_shape) {
+        const auto read = [=](const PixelRect& area, int f, IrisCells& out) {
+            const Size n = iris_cell_size(area, f);
+            out.width = n.width;
+            out.height = n.height;
+            out.rgba.assign(static_cast<std::size_t>(n.width * n.height), {rgb, rgb, rgb, alpha});
+            return true;
+        };
+        return iris_mask(300, 200, read, IrisMaskSource::Auto, plain_is_shape);
+    };
+    CHECK(mask(0.7f, 1.0f, false).empty());  // 画像ファイルでは、今までどおり「形が無い」
+    const IrisMask m = mask(0.7f, 1.0f, true);
+    CHECK(m.width == 300 && m.height == 200);
+    CHECK(std::all_of(m.value.begin(), m.value.end(), [](float v) { return v == 1.0f; }));
+    CHECK(mask(0.0f, 0.0f, true).empty());  // 何も描かれていないレイヤーは、形が無い
+}
+
+TEST_CASE("iris_shape: 縮めるのを GPU に任せるもの (1.9.0) は、画像から直接作るものと同じ形") {
+    // 1500 x 900 の画像 (縮める率 3)。小さい形なので、周りだけをもう 1 度読む
+    const auto inside = [](int x, int y) { return in_polygon(x + 0.5 - 1000, y + 0.5 - 300, 6, 90); };
+    int calls = 0;
+    const auto read = [&](const PixelRect& area, int f, IrisCells& out) {
+        ++calls;
+        CHECK(f == iris_cell_scale(area.x1 - area.x0, area.y1 - area.y0));
+        const Size size = iris_cell_size(area, f);
+        out.width = size.width;
+        out.height = size.height;
+        CHECK(size.width <= kIrisMaskSize && size.height <= kIrisMaskSize);
+        out.rgba.assign(static_cast<std::size_t>(size.width * size.height), {});
+        for (int cy = 0; cy < size.height; ++cy)
+            for (int cx = 0; cx < size.width; ++cx) {
+                float sum = 0.0f;
+                int n = 0;
+                for (int y = area.y0 + cy * f; y < std::min(area.y0 + (cy + 1) * f, area.y1); ++y)
+                    for (int x = area.x0 + cx * f; x < std::min(area.x0 + (cx + 1) * f, area.x1); ++x, ++n) sum += inside(x, y) ? 1.0f : 0.0f;
+                const float v = sum / static_cast<float>(n);
+                out.rgba[static_cast<std::size_t>(cy * size.width + cx)] = {v, v, v, v};
+            }
+        return true;
+    };
+    const auto gpu = make_iris_shape(iris_polar(iris_mask(1500, 900, read, IrisMaskSource::Auto)), 0.0);
+    CHECK(calls == 2);
+    const auto cpu = make_iris_shape(iris_polar(from_image(1500, 900, [&](int x, int y) {
+        return inside(x, y) ? std::array<float, 4>{1, 1, 1, 1} : std::array<float, 4>{0, 0, 0, 0};
+    })), 0.0);
+    CHECK(near(gpu.reach, cpu.reach, 0.01));
+    CHECK(near(gpu.reach, iris_circumradius(6, 0.0), 0.03));
+    for (double turn : {0.0, 0.13, 0.5, 0.8})
+        for (double v : {0.2, 0.7, 0.95}) CHECK(near(iris_shape_at(gpu, turn, v).mean, iris_shape_at(cpu, turn, v).mean, 0.03));
+    // 読めなかったとき
+    CHECK(iris_mask(100, 100, [](const PixelRect&, int, IrisCells&) { return false; }, IrisMaskSource::Auto).empty());
 }

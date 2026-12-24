@@ -359,8 +359,33 @@ def srgb8_to_linear(c):
     return [float(srgb_to_linear(np.array(v / 255.0))) for v in c]
 
 
-def tonemap_fn(x, mode):
+def agx(x):
+    """AgX の近似 (glow.hlsl の agx と同じ。Benjamin Wrensch の Minimal AgX Implementation、MIT License)"""
+    m = np.array([[0.842479062253094, 0.0784335999999992, 0.0792237451477643],
+                  [0.0423282422610123, 0.878468636469772, 0.0791661274605434],
+                  [0.0423756549057051, 0.0784336, 0.879142973793104]])
+    o = np.array([[1.19687900512017, -0.0980208811401368, -0.0990297440797205],
+                  [-0.0528968517574562, 1.15190312990417, -0.0989611768448433],
+                  [-0.0529716355144438, -0.0980434501171241, 1.15107367264116]])
+    c = np.clip((np.log2(np.maximum(x @ m.T, 1e-10)) + 12.47393) / 16.5, 0, 1)
+    c = 15.5 * c**6 - 40.14 * c**5 + 31.96 * c**4 - 6.868 * c**3 + 0.4298 * c**2 + 0.1191 * c - 0.00232
+    return np.maximum(c @ o.T, 0) ** 2.2
+
+
+def tonemap_fn(x, mode, strength=1.0):
     x = np.maximum(x, 0)
+    if mode == 4:  # ラインハルト (4〜8 は 1.9.0)
+        return x / (1 + x)
+    if mode == 5:  # ラインハルト 2 (4.0 が白)
+        return np.clip(x * (1 + x / 16) / (1 + x), 0, 1)
+    if mode == 6:  # ハブル (Uncharted 2、白 11.2)
+        f = lambda v: (v * (0.15 * v + 0.05) + 0.004) / (v * (0.15 * v + 0.5) + 0.06) - 0.02 / 0.3
+        return np.clip(f(2 * x) / f(11.2), 0, 1)
+    if mode == 7:
+        return agx(x)
+    if mode == 8:  # 彩度を抑える (強さは、抜く量に掛かる)
+        l = luma(x)
+        return x + (l - x) * np.clip(l, 0, 1) * strength
     if mode == 1:
         k = 0.8
         return np.where(x <= k, x, k + (1 - k) * (1 - np.exp(-(x - k) / (1 - k))))
@@ -419,8 +444,9 @@ def run(src_premul_srgb, radius, exposure=0.0, threshold=0.0, soft=0.25, glow_on
         gamma_off=False, mask=None, mask_luma=False, mask_invert=False, ca_mode=0, ca_strength=30.0, ca_shift=10.0,
         ca_angle=0.0,
         tint_mode=0, tint_color=(0xff, 0x9a, 0x3c), tint_gradient=None, tint_strength=1.0,
-        blend=0, view=0, source_opacity=1.0, unmult=True, tonemap=0, ibg=None, ibg_mode=1, ibg_fit=1,
-        dirt_mode=0, dirt_strength=1.0, dirt_scale=1.0, dirt_seed=0, dirt_image=None, **plan_kw):
+        blend=0, view=0, source_opacity=1.0, unmult=True, tonemap=0, tonemap_strength=1.0, ibg=None, ibg_mode=1, ibg_fit=1,
+        dirt_mode=0, dirt_strength=1.0, dirt_scale=1.0, dirt_seed=0, dirt_image=None, dirt_inherit=1.0, dirt_exposure=0.0,
+        dirt_gamma=1.0, dirt_repeat=False, **plan_kw):
     tint = None
     tcol = srgb8_to_linear(tint_color)
     if tint_mode == 1:
@@ -488,12 +514,18 @@ def run(src_premul_srgb, radius, exposure=0.0, threshold=0.0, soft=0.25, glow_on
         L = plan["main"]
         glow += read_layer(run_layer(l0, cw, ch, L, q, shift=shift), cw, ch, L, blocky) * (2.0 ** exposure)
         wide_tex = run_layer.wide
-        if tint_mode in (2, 3):
+        if tint_mode in (2, 3, 5):
             tl = np.array(tcol, np.float32)
             if tint_mode == 2:
                 g = linear_to_srgb(glow)
                 c = linear_to_srgb(tl)
                 t = srgb_to_linear(np.where(g < 0.5, 2 * g * c, 1 - 2 * (1 - g) * (1 - c)))
+            elif tint_mode == 5:  # ソフトライト (1.9.0)。1 を超える分はそのまま足す
+                g, c = linear_to_srgb(glow), np.clip(linear_to_srgb(tl), 0, 1)
+                m = np.minimum(g, 1)
+                d = np.where(m <= 0.25, ((16 * m - 12) * m + 4) * m, np.sqrt(np.maximum(m, 0)))
+                r = np.where(c <= 0.5, m - (1 - 2 * c) * m * (1 - m), m + (2 * c - 1) * (d - m))
+                t = srgb_to_linear(r + (g - m))
             else:
                 t = tl * (luma(glow) / max(float(luma(tl[None, None, :])[0, 0, 0]), 1e-5))
             glow = glow + (t - glow) * min(max(tint_strength, 0), 1)
@@ -509,34 +541,40 @@ def run(src_premul_srgb, radius, exposure=0.0, threshold=0.0, soft=0.25, glow_on
         else:
             dh, dw = dirt_image.shape[:2]
             k = max(cw / dw, ch / dh) * dirt_scale
-            im = sample(dirt_image, (xx / k + dw / 2).astype(np.float32), (yy / k + dh / 2).astype(np.float32))
+            ix, iy = xx / k + dw / 2, yy / k + dh / 2
+            if dirt_repeat:  # 端を鏡のように折り返して繰り返す (1.9.0)
+                fold = lambda v, n: np.clip((1 - np.abs((v / n * 0.5) % 1 * 2 - 1)) * n, 0.5, n - 0.5)
+                ix, iy = fold(ix, dw), fold(iy, dh)
+            im = sample(dirt_image, ix.astype(np.float32), iy.astype(np.float32))
             d = srgb_to_linear(np.maximum(im[..., :3], 0))
+        # 汚れが出る範囲 (1.9.0): 光の色に染める (1 = 光の色ごと、0 = 明るさだけ)、露出とガンマ
+        wide = luma(wide) + (wide - luma(wide)) * dirt_inherit
+        if dirt_exposure != 0.0 or dirt_gamma != 1.0:
+            wide = np.maximum(wide * 2.0**dirt_exposure, 0) ** (1 / dirt_gamma)
         glow = glow + wide * d * dirt_strength
     if view == 2:  # グローの入力
         e = l0 if gamma_off else linear_to_srgb(l0)
         return np.concatenate([e, np.clip(e.max(axis=2, keepdims=True), 0, 1)], axis=2)
     glow_only = glow_only or view == 1
     b = base * source_opacity
-    tm = (lambda x: tonemap_fn(x, tonemap)) if tonemap else (lambda x: x)
-    if gamma_off:
-        g = tm(glow)
-        if glow_only:
-            e = g
-        elif blend == 1:
-            e = b[..., :3] + np.clip(g, 0, 1) * (1 - np.clip(b[..., :3], 0, 1))
-        elif blend == 2:
-            e = np.maximum(b[..., :3], g)
-        else:
-            e = b[..., :3] + g
-    elif glow_only:
-        e = linear_to_srgb(tm(glow))
+    enc = (lambda v: v) if gamma_off else linear_to_srgb
+
+    def tone(x):
+        """リニアの光 → トーンマッピングした表示の値。強さ (1.9.0) は、かける前 (1 で切った値) と後を混ぜる"""
+        if not tonemap:
+            return enc(x)
+        t = enc(tonemap_fn(x, tonemap, tonemap_strength))
+        return t if tonemap == 8 or tonemap_strength >= 1 else np.minimum(enc(x), 1) * (1 - tonemap_strength) + t * tonemap_strength
+
+    if glow_only:
+        e = tone(glow)
     elif blend == 0:
         # 元画像は「黒の上に重ねた見た目」(乗算済みの sRGB の値そのもの) をリニアにして光を足す。
         # 縁 (半透明) でも、内側と外側の間の明るさになる (S6.1 の修正)
-        sl = srgb_to_linear(np.maximum(b[..., :3], 0))
-        e = b[..., :3] + (linear_to_srgb(tm(sl + glow)) - linear_to_srgb(tm(sl)))
+        sl = np.maximum(b[..., :3], 0) if gamma_off else srgb_to_linear(np.maximum(b[..., :3], 0))
+        e = b[..., :3] + (tone(sl + glow) - tone(sl))
     else:
-        g = linear_to_srgb(tm(glow))
+        g = tone(glow)
         e = b[..., :3] + np.clip(g, 0, 1) * (1 - np.clip(b[..., :3], 0, 1)) if blend == 1 else np.maximum(b[..., :3], g)
     ea = np.clip(e.max(axis=2, keepdims=True), 0, 1)
     if unmult:
@@ -626,6 +664,11 @@ def main(out_path):
         ("image based glow: multiply (text x gradient)", dict(radius=100, obj="white", ibg="rainbow", ibg_mode=2)),
         ("image based glow: add", dict(radius=100, ibg="rainbow", ibg_mode=3, threshold=0.5)),
         ("view: glow input, IBG multiply", dict(radius=100, obj="white", ibg="rainbow", ibg_mode=2, view=2)),
+        ("tonemap: AgX", dict(radius=100, exposure=2, tonemap=7)),
+        ("tonemap: Hable 50%", dict(radius=100, exposure=2, tonemap=6, tonemap_strength=0.5)),
+        ("tint: soft light", dict(radius=100, exposure=1, tint_mode=5)),
+        ("lens dirt keeps the image color (inherit 0%), repeat", dict(radius=150, obj="lights", exposure=1, dirt_mode=2, dirt_image="rainbow",
+                                                                     dirt_strength=2, dirt_inherit=0.0, dirt_scale=0.4, dirt_repeat=True)),
     ]
     objs = {"text": text_object("DeepGlow", (0, 200, 255)), "lights": lights_object(), "colors": colors_object(),
             "white": text_object("DeepGlow", (255, 255, 255))}
@@ -639,6 +682,8 @@ def main(out_path):
             kw["mask"] = masks[kw["mask"]]
         if "ibg" in kw:
             kw["ibg"] = images[kw["ibg"]]
+        if "dirt_image" in kw:
+            kw["dirt_image"] = images[kw["dirt_image"]]
         res = run(obj, **kw)
         tile = over(res, bg, 720, 300)
         img = Image.fromarray((tile * 255 + 0.5).astype(np.uint8))
