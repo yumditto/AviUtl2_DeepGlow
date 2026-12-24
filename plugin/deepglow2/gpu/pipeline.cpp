@@ -71,15 +71,26 @@ struct IrisConstants {
     float energy[4];
     float wide[4];
     float ca[4];
-    float edge[4];  // 1.5.1 輪郭のくっきり (x = 1 で使う)
+    float edge[4];  // 1.5.1 輪郭のくっきり (x = 1 で使う)、y = 数を決めて重ねる形の数 (1.10.0)
     float band_a[kIrisMaxBands][4];
     float band_b[kIrisMaxBands][4];
     float band_d[kIrisMaxBands][4];
     float band_f[kIrisMaxBands][4];  // 1.5.1
+    float step_a[kIrisMaxSteps][4];  // 1.10.0 重なりの数
+    float step_f[kIrisMaxSteps][4];
+    int line_in[4];  // 1.10.0 細かい段での計算
+    int line_out[4];
+    float fine[4];
+    float map[4];
+    float mid[4];
+    float uv1[4];
+    float uv2[4];
 };
-static_assert(sizeof(IrisConstants) == 1184);
+static_assert(sizeof(IrisConstants) == 2320);
 static_assert(offsetof(IrisConstants, band_a) == 160);
 static_assert(offsetof(IrisConstants, band_f) == 928);
+static_assert(offsetof(IrisConstants, step_a) == 1184);
+static_assert(offsetof(IrisConstants, line_in) == 2208);
 constexpr DXGI_FORMAT kFftFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;  // FFT の途中 (複素数 2 つ)
 
 // iris.hlsl のシェーダを 1 つ動かす (t2 = 形の表は呼び出し側で付け外しする)
@@ -108,6 +119,28 @@ void set_iris_form(IrisConstants& c, const IrisPlan& ip) {
     c.shape[2] = ip.shape_scale;
     c.shape[3] = ip.roundness;
     c.phase[0] = ip.phase;
+}
+
+// 光 (帯・数を決めて重ねる形・光の量) を定数に入れる
+void set_iris_light(IrisConstants& c, const IrisPlan& ip) {
+    const int nb = std::min(static_cast<int>(ip.bands.size()), kIrisMaxBands), ns = std::min(static_cast<int>(ip.steps.size()), kIrisMaxSteps);
+    c.area[3] = nb;
+    if (ip.edge > 0.0f) c.edge[0] = 1.0f;  // 輪郭のくっきり (1.5.1)
+    c.edge[1] = static_cast<float>(ns);
+    for (int k = 0; k < 3; ++k) {
+        c.energy[k] = ip.energy[static_cast<size_t>(k)];
+        for (int b = 0; b < nb; ++b) {
+            const IrisBand& band = ip.bands[static_cast<size_t>(b)];
+            c.band_a[b][0] = band.rho0;
+            c.band_b[b][k] = band.inv_rho1_sq[k];
+            c.band_d[b][k] = band.density[k];
+            c.band_f[b][k] = band.flat[k];
+        }
+        for (int i = 0; i < ns; ++i) {
+            c.step_a[i][k] = ip.steps[static_cast<size_t>(i)].inv_rho_sq[k];
+            c.step_f[i][k] = ip.steps[static_cast<size_t>(i)].value[k];
+        }
+    }
 }
 
 bool compile_cs(ID3D11Device* device, const char* src, const char* file, const char* entry, ComPtr<ID3D11ComputeShader>& out,
@@ -233,6 +266,7 @@ struct Pipeline::LayerRun {
     PoolTexture** wide = nullptr;  // 広い光 (外側の段だけを足し上げた途中の結果)
     int* wide_level = nullptr;
     const IrisPlan* iris = nullptr;  // 絞り (1.5.0。丸いグローで使うとき)
+    const IrisFine* fine = nullptr;  // 絞りを細かい段で計算する (1.10.0)。iris と一緒に渡す
     // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲 (null なら分からない = 全体)
     const PixelRect* src_rect = nullptr;
 };
@@ -360,9 +394,12 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         dispatch(ctx, p);
     }
 
-    // 絞り (1.5.0): 段 j までだけ縮め、段 j から外は FFT でまとめて作る
-    const IrisPlan* iris = (run.iris && run.iris->enabled && run.iris->level >= top && run.iris->level < n) ? run.iris : nullptr;
-    const int last = iris ? iris->level : n - 1;
+    // 絞り (1.5.0): 段 j までだけ縮め、段 j から外は FFT でまとめて作る。
+    // 細かい段で計算するとき (1.10.0) は、FFT を段 jf (< j) でして、段 jf 〜 j - 1 のぼかしを後で足す
+    const IrisFine* fine = run.iris && run.fine && run.fine->enabled && run.fine->level >= top ? run.fine : nullptr;
+    const IrisPlan* iris = (run.iris && (run.iris->enabled || fine) && run.iris->level >= top && run.iris->level < n) ? run.iris : nullptr;
+    if (!iris) fine = nullptr;
+    const int last = fine ? std::max(iris->level - 1, fine->level) : iris ? iris->level : n - 1;
 
     // 縮小 (段は中心に揃えてある。o = 段 i の画素 k に対応する段 i-1 の画素 2k + o のずれ)
     const int down_flags = run.q.down13 ? 2 : 0;
@@ -393,28 +430,12 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
     PoolTexture* smaller = nullptr;
     PoolTexture* wide_tex = nullptr;
     int wide_level = wide_at;
-    int from = n - 1;
-    if (iris) {
-        // 段 j の足し上げ = 段 j 以上の光を FFT でまとめて作ったもの。広い光の段が j 以上なら、その割合を掛けたものを広い光に
-        const int j = iris->level;
-        const bool want_wide = run.wide && wide_at >= j;
-        PoolTexture* wide_iris = nullptr;
-        const PixelRect rect = use_rects ? rects[static_cast<size_t>(j)] : full_rect(pyr.size[static_cast<size_t>(j)]);
-        smaller = run_iris(ctx, layer, *iris, lv[static_cast<size_t>(j)], rect, run,
-                           (want_wide && wide_at > j) ? &wide_iris : nullptr, wide_at, error);
-        if (!smaller) return nullptr;
-        if (lv[static_cast<size_t>(j)] != run.canvas0) TexturePool::release(lv[static_cast<size_t>(j)]);
-        if (want_wide) {
-            wide_tex = wide_at > j ? wide_iris : smaller;
-            wide_level = j;
-        }
-        from = j - 1;
-    }
-    for (int i = from; i >= top; --i) {
+    // 段 i のぼかしに、小さい段の足し上げ (smaller。無ければこの段だけ) を足して、smaller にする
+    const auto combine = [&](int i) {
         const auto ui = static_cast<size_t>(i);
         PoolTexture* a = lv[ui];
         PoolTexture* acc = pool_.acquire(a->width, a->height, kWorkFormat, error);
-        if (!acc) return nullptr;
+        if (!acc) return false;
         Pass p;
         p.cs = cs_upcombine_.Get();
         p.srv[0] = a->srv.Get();
@@ -456,7 +477,9 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
                 p.c.p1[2] = pos * run.ca.radial;  // 放射状は段でも同じ率 (A は線形)
             }
         }
-        for (int c = 0; c < 3; ++c) p.c.p0[c] = layer.weights_rgb[ui][static_cast<size_t>(c)];
+        // 絞りの重なりの数を決めたときは、内側の段の重みが違う (1.10.0)
+        const auto& w = iris && ui < iris->inner.size() ? iris->inner[ui] : layer.weights_rgb[ui];
+        for (int c = 0; c < 3; ++c) p.c.p0[c] = w[static_cast<size_t>(c)];
         if (use_rects) {
             // ぼかしが読む所 (色収差のずれも含めて) が全部範囲の外なら、この段のぼかしは 0
             int bx = reach, by = reach;
@@ -479,7 +502,49 @@ PoolTexture* Pipeline::run_layer(ID3D11DeviceContext* ctx, const GlowLayer& laye
         if (smaller && smaller != wide_tex) TexturePool::release(smaller);
         if (run.wide && i == wide_at) wide_tex = acc;
         smaller = acc;
+        return true;
+    };
+    int from = n - 1;
+    if (fine) {
+        // 段 j 以上の光を段 jf で作り、段 jf 〜 j - 1 のぼかしと合わせる (1.10.0)
+        const int j = iris->level, jf = fine->level;
+        PoolTexture* source = fine->canvas ? run.canvas0 : lv[static_cast<size_t>(jf)];
+        PoolTexture* shaped = run_fine(ctx, *fine, source, error);
+        if (!shaped) return nullptr;
+        if (jf >= j && lv[static_cast<size_t>(jf)] != run.canvas0) TexturePool::release(lv[static_cast<size_t>(jf)]);  // この段のぼかしは無い
+        for (int i = j - 1; i >= jf; --i)
+            if (!combine(i)) return nullptr;
+        // 広い光: 段 wide_at が段 jf より外なら、ここで一緒に作る (段 wide_at 〜 j - 1 のぼかし + 絞りの光のうちその割合)
+        const bool want_wide = run.wide && wide_at > jf;
+        PoolTexture* part = want_wide && wide_at < j ? wide_tex : nullptr;
+        PoolTexture* wide_iris = nullptr;
+        PoolTexture* sum = merge_fine(ctx, layer, *fine, shaped, smaller, part, run, want_wide ? &wide_iris : nullptr, wide_at, error);
+        if (!sum) return nullptr;
+        TexturePool::release(shaped);
+        if (smaller) TexturePool::release(smaller);
+        if (part) TexturePool::release(part);
+        smaller = sum;
+        wide_tex = want_wide ? wide_iris : (run.wide && wide_at == jf) ? sum : nullptr;
+        if (want_wide) wide_level = jf;
+        from = jf - 1;
+    } else if (iris) {
+        // 段 j の足し上げ = 段 j 以上の光を FFT でまとめて作ったもの。広い光の段が j 以上なら、その割合を掛けたものを広い光に
+        const int j = iris->level;
+        const bool want_wide = run.wide && wide_at >= j;
+        PoolTexture* wide_iris = nullptr;
+        const PixelRect rect = use_rects ? rects[static_cast<size_t>(j)] : full_rect(pyr.size[static_cast<size_t>(j)]);
+        smaller = run_iris(ctx, layer, *iris, lv[static_cast<size_t>(j)], rect, run,
+                           (want_wide && wide_at > j) ? &wide_iris : nullptr, wide_at, error);
+        if (!smaller) return nullptr;
+        if (lv[static_cast<size_t>(j)] != run.canvas0) TexturePool::release(lv[static_cast<size_t>(j)]);
+        if (want_wide) {
+            wide_tex = wide_at > j ? wide_iris : smaller;
+            wide_level = j;
+        }
+        from = j - 1;
     }
+    for (int i = from; i >= top; --i)
+        if (!combine(i)) return nullptr;
     if (run.wide) {
         *run.wide = wide_tex;  // top と同じ段なら結果そのもの
         if (run.wide_level) *run.wide_level = wide_level;
@@ -579,8 +644,6 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
     c.area[0] = ip.size.width;
     c.area[1] = ip.size.height;
     c.area[2] = ip.extent;
-    const int nb = std::min(static_cast<int>(ip.bands.size()), kIrisMaxBands);
-    c.area[3] = nb;
     // S16: 段 0 がキャンバスの段 0 そのもののときは、光の元の周りしか書いていない。その外は読まずに 0
     const PixelRect r = expand_rect(rect, 0, ip.size);  // 段 j の中に切り詰める
     c.rect[0] = r.x0;
@@ -588,20 +651,10 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
     c.rect[2] = r.x1;
     c.rect[3] = r.y1;
     set_iris_form(c, ip);
-    for (int k = 0; k < 3; ++k) c.energy[k] = ip.energy[static_cast<size_t>(k)];
-    if (ip.edge > 0.0f) c.edge[0] = 1.0f;  // 輪郭のくっきり (1.5.1)
+    set_iris_light(c, ip);
     if (wide_out) {
         const auto ws = iris_wide_scale(ip, wide_at);
         for (int k = 0; k < 3; ++k) c.wide[k] = ws[static_cast<size_t>(k)];
-    }
-    for (int b = 0; b < nb; ++b) {
-        const IrisBand& band = ip.bands[static_cast<size_t>(b)];
-        c.band_a[b][0] = band.rho0;
-        for (int k = 0; k < 3; ++k) {
-            c.band_b[b][k] = band.inv_rho1_sq[k];
-            c.band_d[b][k] = band.density[k];
-            c.band_f[b][k] = band.flat[k];
-        }
     }
     auto go = [&](ID3D11ComputeShader* cs, PoolTexture* t0, PoolTexture* t1, PoolTexture* u0, PoolTexture* u1, int gx, int gy) {
         run_iris_shader(ctx, cb_iris_.Get(), lin_border_.Get(), cs, c, t0 ? t0->srv.Get() : nullptr, t1 ? t1->srv.Get() : nullptr,
@@ -673,6 +726,164 @@ PoolTexture* Pipeline::run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer
     return out;
 }
 
+bool Pipeline::ensure_fine(bool image, std::wstring& error) {
+    if (!fine_error_.empty()) return error = fine_error_, false;
+    const struct {
+        const char* entry;
+        ComPtr<ID3D11ComputeShader>* out;
+    } list[] = {{"cs_fine_fft", &cs_fine_fft_},
+                {"cs_fine_multiply", &cs_fine_multiply_},
+                {"cs_fine_merge", &cs_fine_merge_},
+                {image ? "cs_fine_kernel_image" : "cs_fine_kernel", image ? &cs_fine_kernel_image_ : &cs_fine_kernel_}};
+    for (const auto& e : list) {
+        if (*e.out || compile_cs(device_.Get(), shaders::k_iris, "iris.hlsl", e.entry, *e.out, error)) continue;
+        fine_error_ = error;
+        notice_ = L"絞りを元の解像度で計算するシェーダを作れないので、今までの細かさで描く: " + error;
+        return false;
+    }
+    return true;
+}
+
+PoolTexture* Pipeline::run_fine(ID3D11DeviceContext* ctx, const IrisFine& f, PoolTexture* src, std::wstring& error) {
+    if (!src || src->width < f.source.x1 || src->height < f.source.y1) return error = L"絞り: 段の大きさが計画と合わない", nullptr;
+    const IrisPlan& ip = f.plan;
+    IrisConstants c{};
+    c.fft[0] = ip.nx;
+    c.fft[1] = ip.ny;
+    set_iris_form(c, ip);
+    set_iris_light(c, ip);
+    set4(c.map, f.map);
+    auto go = [&](ID3D11ComputeShader* cs, PoolTexture* t0, PoolTexture* t1, PoolTexture* u0, int gx, int gy) {
+        run_iris_shader(ctx, cb_iris_.Get(), lin_border_.Get(), cs, c, t0 ? t0->srv.Get() : nullptr, t1 ? t1->srv.Get() : nullptr,
+                        u0->uav.Get(), nullptr, gx, gy);
+    };
+    // 1 回分の FFT。flags は cs_fine_fft の ir_flags.x。入力の番号 i は画像の (i + in_shift) mod N 番目 (in_count 個まで)、
+    // 出力の番号 i は画像の (i + out_shift) mod N 番目 (out_count 個まで)
+    struct Line {
+        int flags, lines, in_shift, in_count, out_shift, out_count;
+    };
+    auto fft = [&](const Line& l, PoolTexture* from, PoolTexture* to) {
+        const bool cols = (l.flags & 1) != 0, level = (l.flags & 4) != 0;
+        c.flags[0] = l.flags;
+        c.line_in[0] = l.in_shift;
+        c.line_in[1] = l.in_count;
+        c.line_in[2] = level ? f.source.x0 : 0;
+        c.line_in[3] = level ? f.source.y0 : 0;
+        c.line_out[0] = l.out_shift;
+        c.line_out[1] = l.out_count;
+        c.line_out[2] = cols ? f.split_y : f.split_x;
+        go(cs_fine_fft_.Get(), from, nullptr, to, c.line_out[2], l.lines);
+    };
+    PoolTexture* t[3] = {};
+    for (auto& x : t)
+        if (x = pool_.acquire(ip.nx, ip.ny, kFftFormat, error); !x) return nullptr;
+
+    // 核: 中心を画素 (left, up) に置いて描き、行 → 列の FFT
+    const int kw = f.left + f.right + 1, kh = f.up + f.down + 1;
+    c.line_in[0] = f.left;
+    c.line_in[1] = f.up;
+    c.line_in[2] = kw;
+    c.line_in[3] = kh;
+    if (ip.image) ctx->CSSetShaderResources(2, 1, &shape_srv_);
+    go(ip.image ? cs_fine_kernel_image_.Get() : cs_fine_kernel_.Get(), nullptr, nullptr, t[0], dispatch_count(kw, kGroup),
+       dispatch_count(kh, kGroup));
+    if (ip.image) {
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->CSSetShaderResources(2, 1, &none);
+    }
+    fft({0, kh, f.left, kw, 0, ip.nx}, t[0], t[1]);
+    fft({1, ip.nx, f.up, kh, 0, ip.ny}, t[1], t[2]);
+    // 画像: 光の元の範囲だけを読む
+    const int sw = f.source.x1 - f.source.x0, sh = f.source.y1 - f.source.y0;
+    fft({4, sh, 0, sw, 0, ip.nx}, src, t[0]);
+    fft({1, ip.nx, 0, sh, 0, ip.ny}, t[0], t[1]);
+    // 掛けて、列 → 行の逆 FFT。光の届く範囲だけを書く
+    c.fine[1] = f.whole ? 0.0f : static_cast<float>(f.density);
+    go(cs_fine_multiply_.Get(), t[1], t[2], t[0], dispatch_count(ip.nx, kGroup), dispatch_count(ip.ny / 2 + 1, kGroup));
+    TexturePool::release(t[2]);
+    const int ow = f.out.x1 - f.out.x0, oh = f.out.y1 - f.out.y0;
+    PoolTexture* out = pool_.acquire(ow, oh, kWorkFormat, error);
+    if (!out) return nullptr;
+    fft({1 | 2, ip.nx, 0, ip.ny, f.source.y0 - f.out.y0, oh}, t[0], t[1]);
+    c.fine[0] = 1.0f / (static_cast<float>(ip.nx) * static_cast<float>(ip.ny));
+    fft({2 | 8, oh, 0, ip.nx, f.source.x0 - f.out.x0, ow}, t[1], out);
+    TexturePool::release(t[0]);
+    TexturePool::release(t[1]);
+    timer_.mark(ctx, L"絞り (FFT)");
+    return out;
+}
+
+PoolTexture* Pipeline::merge_fine(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisFine& f, PoolTexture* shaped,
+                                  PoolTexture* inner, PoolTexture* part, const LayerRun& run, PoolTexture** wide_out, int wide_at,
+                                  std::wstring& error) {
+    const IrisPlan& ip = f.plan;
+    const Pyramid& pyr = layer.pyramid;
+    PoolTexture* out = pool_.acquire(f.size.width, f.size.height, kWorkFormat, error);
+    if (!out) return nullptr;
+    PoolTexture* wide = nullptr;
+    if (wide_out && !(wide = pool_.acquire(f.size.width, f.size.height, kWorkFormat, error))) return nullptr;
+    IrisConstants c{};
+    c.area[0] = f.size.width;
+    c.area[1] = f.size.height;
+    c.rect[0] = f.out.x0;
+    c.rect[1] = f.out.y0;
+    c.rect[2] = f.out.x1;
+    c.rect[3] = f.out.y1;
+    c.flags[0] = (wide ? 1 : 0) | (run.ca.parallel ? 2 : 0) | (inner ? 8 : 0) | (f.canvas ? 16 : 0) | (part ? 32 : 0);
+    // この段の px → 作業空間の段 0 の px → 段の uv
+    float same[4], uv[4];
+    level_uv_map(pyr, f.level, same);
+    const float w = static_cast<float>(f.size.width), h = static_cast<float>(f.size.height);
+    if (f.canvas) {
+        float unused[4];
+        set_layer(c.map, c.mid, unused, layer.warp, layer.warp.a, run.canvas);
+        set4(c.uv1, same);
+    }
+    if (wide) {
+        const auto ws = iris_wide_scale(ip, wide_at);
+        for (int k = 0; k < 3; ++k) c.wide[k] = ws[static_cast<size_t>(k)];
+        level_uv_map(pyr, wide_at, uv);
+        // 位置がこの段の px のときは、段 0 の px に直す分も入れる (段 0 の px = (位置 / 大きさ - same.zw) / same.xy)
+        const float kx = f.canvas ? 1.0f : 1.0f / (w * same[0]), ky = f.canvas ? 1.0f : 1.0f / (h * same[1]);
+        c.uv2[0] = uv[0] * kx;
+        c.uv2[1] = uv[1] * ky;
+        c.uv2[2] = uv[2] - (f.canvas ? 0.0f : same[2] / same[0] * uv[0]);
+        c.uv2[3] = uv[3] - (f.canvas ? 0.0f : same[3] / same[1] * uv[1]);
+    }
+    // 色収差 (ずらし): run_iris と同じ (帯の段の位置を光の量で平均したずれ幅)
+    const float pos_r = ip.mean_pos[0], pos_b = ip.mean_pos[2];
+    if (run.ca.enabled && (pos_r > 0.0f || pos_b > 0.0f)) {
+        c.flags[0] |= 4;
+        if (run.ca.parallel) {
+            const float* m = layer.warp.a;
+            const float k = std::ldexp(1.0f, -f.level);
+            const float dx = f.canvas ? run.ca.dx : k * (m[0] * run.ca.dx + m[1] * run.ca.dy);
+            const float dy = f.canvas ? run.ca.dy : k * (m[2] * run.ca.dx + m[3] * run.ca.dy);
+            c.ca[0] = pos_r * dx;
+            c.ca[1] = pos_r * dy;
+            c.ca[2] = pos_b * dx;
+            c.ca[3] = pos_b * dy;
+        } else {
+            c.ca[0] = pos_r * run.ca.radial;
+            c.ca[1] = pos_b * run.ca.radial;
+            c.ca[2] = f.canvas ? 0.5f * static_cast<float>(run.canvas.width) : (static_cast<float>(pyr.cx[0]) * same[0] + same[2]) * w;
+            c.ca[3] = f.canvas ? 0.5f * static_cast<float>(run.canvas.height) : (static_cast<float>(pyr.cy[0]) * same[1] + same[3]) * h;
+        }
+    }
+    if (part) {
+        ID3D11ShaderResourceView* third = part->srv.Get();
+        ctx->CSSetShaderResources(2, 1, &third);
+    }
+    run_iris_shader(ctx, cb_iris_.Get(), lin_border_.Get(), cs_fine_merge_.Get(), c, shaped->srv.Get(), inner ? inner->srv.Get() : nullptr,
+                    out->uav.Get(), wide ? wide->uav.Get() : nullptr, dispatch_count(f.size.width, kGroup), dispatch_count(f.size.height, kGroup));
+    if (part) {
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->CSSetShaderResources(2, 1, &none);
+    }
+    if (wide_out) *wide_out = wide;
+    return out;
+}
+
 bool Pipeline::make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what,
                         std::wstring& error) {
     D3D11_TEXTURE2D_DESC d{};
@@ -703,15 +914,24 @@ bool Pipeline::make_dst_uav(ID3D11Texture2D* dst, Size canvas, ComPtr<ID3D11Unor
 }
 
 bool Pipeline::prepare(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error) {
-    if (prepare_layers(src, params, error)) return true;
-    abandon();
-    return false;
+    for (;;) {
+        if (prepare_layers(src, params, error)) return true;
+        abandon();
+        // 絞りを元の解像度で計算しようとしていたなら、GPU のメモリが足りないかもしれない。もっと小さい FFT でやり直す (1.10.0)。
+        // 上限は下がるだけなので、いずれ今までの計算になる
+        if (!fine_.enabled) return false;
+        fine_limit_ = static_cast<double>(fine_.plan.nx) * fine_.plan.ny - 1.0;
+        notice_ = L"絞りを元の解像度で計算できないので、少し粗く計算する: " + error;
+        error.clear();
+    }
 }
 
 bool Pipeline::prepare_layers(ID3D11Texture2D* src, const GlowPassParams& params, std::wstring& error) {
     prepared_ = false;
     base_ = canvas0_ = glow_ = streak_ = wide_ = shine_ = nullptr;
     rays_.clear();
+    fine_ = {};
+    glow_canvas_ = false;
     if (!src) return error = L"元画像のテクスチャが null", false;
     ComPtr<ID3D11Device> device;
     src->GetDevice(&device);
@@ -771,6 +991,15 @@ bool Pipeline::prepare_layers(ID3D11Texture2D* src, const GlowPassParams& params
     // (光条・筋・光芒・グローの入力の表示は光の元のどこでも読むので、そのときは全体を書く)
     const PixelRect write_rect = (shared_rects && plan.main_only && !params.shine) ? expand_rect(src_rect, write_guard(plan.kernel), c0)
                                                                                     : full_rect(Size{1 << 20, 1 << 20});
+    // 絞りを細かい段で計算する (1.10.0)。段 0 で計算するなら、段 0 のぼかしもその前に要るので、合成では作らない
+    if (any_light && !plan.main.empty() && plan.iris_detail != IrisDetail::Auto) {
+        const GlowLayer& l = plan.main;
+        fine_ = make_iris_fine(plan, level_rects(l.pyramid, share0 ? src_rect : warp_rect(src_rect, l.warp, canvas, l.pyramid.size[0])),
+                               src_rect, fine_limit_);
+        std::wstring why;
+        if (fine_.enabled && !ensure_fine(plan.iris.image, why)) fine_ = {};
+        if (fine_.enabled && fine_.level == 0) plan_.fuse_level0 = false;
+    }
 
     ComPtr<ID3D11DeviceContext> ctx;
     device_->GetImmediateContext(&ctx);
@@ -839,13 +1068,17 @@ bool Pipeline::prepare_layers(ID3D11Texture2D* src, const GlowPassParams& params
         if (any_light && !plan.main.empty()) {
             LayerRun m = run;
             m.stop_level = plan.fuse_level0 ? 1 : 0;
-            if (plan.iris.enabled) {
+            if (plan.iris.enabled || fine_.enabled) {
                 // 絞り (1.5.0): シェーダを作れなければ、指数 (段と重みは同じ) で描く
                 std::wstring iris_error;
                 if (ensure_iris(iris_error) &&
-                    (!plan.iris.image || ensure_iris_shape(ctx.Get(), params.iris_shape, params.iris_shape_id, iris_error)))
+                    (!plan.iris.image || ensure_iris_shape(ctx.Get(), params.iris_shape, params.iris_shape_id, iris_error))) {
                     m.iris = &plan.iris;
+                    if (fine_.enabled) m.fine = &fine_;
+                }
             }
+            glow_canvas_ = m.fine && fine_.canvas;
+            weight0_ = m.iris && !plan.iris.inner.empty() ? plan.iris.inner[0] : plan.main.weights_rgb[0];
             m.level0_from_canvas = share0;
             if (params.wide) {
                 m.wide = &wide_;
@@ -989,7 +1222,11 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
             c.l0_s[2] = 1.0f / static_cast<float>(canvas.width);
             c.l0_s[3] = 1.0f / static_cast<float>(canvas.height);
         }
-        if (glow_) {
+        if (glow_ && glow_canvas_) {  // キャンバスの上で計算した絞り (1.10.0): 画素中心をそのまま読む
+            c.l0_m[0] = c.l0_m[3] = 1.0f;
+            c.l0_s[0] = 1.0f / static_cast<float>(canvas.width);
+            c.l0_s[1] = 1.0f / static_cast<float>(canvas.height);
+        } else if (glow_) {
             set_read(c.l0_m, c.l0_c, c.l0_s, plan.main, glow_level_, canvas);
             if (plan.fuse_level0) {
                 // 段 0 をここで作る (S14): tex13 = 段 0 (= キャンバスの段 0)、tex1 = 段 1 の足し上げ
@@ -1003,7 +1240,7 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
                 c.fuse_b[0] = static_cast<float>(pyr.size[1].width);
                 c.fuse_b[1] = static_cast<float>(pyr.size[1].height);
                 c.fuse_b[2] = plan.quality.up_tent ? 1.0f : 0.0f;
-                for (int i = 0; i < 3; ++i) c.fuse_w[i] = plan.main.weights_rgb[0][static_cast<size_t>(i)];
+                for (int i = 0; i < 3; ++i) c.fuse_w[i] = weight0_[static_cast<size_t>(i)];
                 set4(c.bk0, plan.kernel.bk0);
                 set4(c.bk1, plan.kernel.bk1);
                 set_act(c.act, fuse_act_);  // S16: 段 0 の光の元が 0 の所はぼかしを読まない
@@ -1059,9 +1296,8 @@ bool Pipeline::composite(ID3D11Texture2D* dst, const CompositeParams& params, st
         if (wide_ && (pattern || params.show == 5)) {
             flags |= 1 << 22;
             p.srv[5] = wide_->srv.Get();
-            float s[4];
-            level_uv_map(plan.main.pyramid, wide_level_, s);
-            set4(c.p1, s);
+            if (glow_canvas_) set4(c.p1, c.l0_s);  // 広い光もキャンバスの上にある
+            else level_uv_map(plan.main.pyramid, wide_level_, c.p1);
             if (wide_level_ > 0) {
                 // 縮めた段から: 3 次 B スプラインでなめらかに拡大 (S11)
                 flags |= 1 << 14;

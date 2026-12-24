@@ -142,6 +142,15 @@ ExpLevels exp_levels(double target, double sigma0, int by_size) {
     return e;
 }
 
+Rgb tint_at(const TintSettings& tint, double position) {
+    Rgb c{1.0, 1.0, 1.0};
+    if (tint.mode == TintMode::Multiply) c = tint.color;
+    else if (tint.mode == TintMode::Multicolor) c = sample_gradient(tint.gradient, position);
+    else return c;
+    const double k = std::clamp(std::isfinite(tint.strength) ? tint.strength : 1.0, 0.0, 1.0);
+    return {1.0 + (c.r - 1.0) * k, 1.0 + (c.g - 1.0) * k, 1.0 + (c.b - 1.0) * k};
+}
+
 void aspect_axes(double aspect, double& kx, double& ky) {
     const double e = std::clamp(std::isfinite(aspect) ? aspect : 1.0, 0.0, 2.0) - 1.0;  // -1〜1
     const double k = std::exp2(-kAspectStops * std::fabs(e));
@@ -164,17 +173,6 @@ struct LayerInput {
     std::array<double, 3> rgb_radius{1.0, 1.0, 1.0};  // R/G/B の半径倍率
     const TintSettings* tint = nullptr;               // 乗算・マルチカラーのティント (段ごとの色)
 };
-
-// 段 i に掛ける色 (乗算・マルチカラー)。position = 段の位置 (0 = 芯, 1 = いちばん外側)
-Rgb level_tint(const TintSettings* tint, double position) {
-    if (!tint) return {1.0, 1.0, 1.0};
-    Rgb c{1.0, 1.0, 1.0};
-    if (tint->mode == TintMode::Multiply) c = tint->color;
-    else if (tint->mode == TintMode::Multicolor) c = sample_gradient(tint->gradient, position);
-    else return c;
-    const double k = std::clamp(std::isfinite(tint->strength) ? tint->strength : 1.0, 0.0, 1.0);
-    return {1.0 + (c.r - 1.0) * k, 1.0 + (c.g - 1.0) * k, 1.0 + (c.b - 1.0) * k};
-}
 
 // 段ごとの重み (作業空間の半径 target_sigma = 最後の段の σ)
 std::vector<double> level_weights(const LayerInput& in, double target, double sigma0, int by_size) {
@@ -307,6 +305,8 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, Size count_canvas, cons
         for (double v : mono) layer.weights.push_back(static_cast<float>(v));
     }
     for (auto& v : wc) fold(v);
+    for (std::size_t c = 0; c < 3; ++c)
+        for (double v : wc[c]) layer.channel_light[c] += v;
 
     // 段ごとの色 (ティント)。段の位置は半径から求めた実数の段数で 0〜1 に (半径を動かしても色が飛ばない)
     const double real_last = std::max(std::log2(std::max(target, 1e-9) / q.level_sigma0), 1e-6);
@@ -315,7 +315,7 @@ GlowLayer build_layer(const LayerInput& in, Size canvas, Size count_canvas, cons
     for (std::size_t i = 0; i < n; ++i) {
         const double pos = std::clamp(static_cast<double>(i) / real_last, 0.0, 1.0);
         layer.level_pos[i] = static_cast<float>(pos);
-        const Rgb t = level_tint(in.tint, pos);
+        const Rgb t = in.tint ? tint_at(*in.tint, pos) : Rgb{1.0, 1.0, 1.0};
         layer.weights_rgb[i] = {static_cast<float>(wc[0][i] * t.r), static_cast<float>(wc[1][i] * t.g),
                                 static_cast<float>(wc[2][i] * t.b)};
     }
@@ -409,7 +409,10 @@ GlowPlan build_plan(const GlowSettings& s, Size src, Margin margin, int base, co
     }
     main.tint = &s.tint;
     plan.main = build_layer(main, plan.canvas, plan.base_canvas, plan.quality);
-    if (s.mode == GlowMode::Iris && !plan.main.empty()) plan.iris = make_iris_plan(plan.main, s.iris, plan.quality, s.quality);
+    if (s.mode == GlowMode::Iris && !plan.main.empty()) {
+        plan.iris = make_iris_plan(plan.main, s, plan.quality);
+        plan.iris_detail = s.iris.detail;
+    }
 
     if (st.in.radius > 0.0) {
         plan.streak = build_layer(st.in, plan.canvas, plan.base_canvas, plan.quality);

@@ -79,7 +79,7 @@ jobs:
           # シェーダを足したらここにも足す (プラグインは実行時に同じものを D3DCompile する)
           $entries = @{
             "glow" = @(@("cs_prefilter", "cs_5_0"), @("cs_down", "cs_5_0"), @("cs_warp", "cs_5_0"), @("cs_upcombine", "cs_5_0"), @("cs_shine", "cs_5_0"), @("cs_composite", "cs_5_0"))
-            "iris" = @(@("cs_iris_kernel", "cs_5_0"), @("cs_iris_kernel_image", "cs_5_0"), @("cs_iris_source", "cs_5_0"), @("cs_iris_cols", "cs_5_0"), @("cs_iris_multiply", "cs_5_0"), @("cs_iris_output", "cs_5_0"), @("cs_iris_shift", "cs_5_0"), @("cs_iris_reduce", "cs_5_0"), @("cs_iris_view", "cs_5_0"))
+            "iris" = @(@("cs_iris_kernel", "cs_5_0"), @("cs_iris_kernel_image", "cs_5_0"), @("cs_iris_source", "cs_5_0"), @("cs_iris_cols", "cs_5_0"), @("cs_iris_multiply", "cs_5_0"), @("cs_iris_output", "cs_5_0"), @("cs_iris_shift", "cs_5_0"), @("cs_iris_reduce", "cs_5_0"), @("cs_iris_view", "cs_5_0"), @("cs_fine_kernel", "cs_5_0"), @("cs_fine_kernel_image", "cs_5_0"), @("cs_fine_fft", "cs_5_0"), @("cs_fine_multiply", "cs_5_0"), @("cs_fine_merge", "cs_5_0"))
           }
           foreach ($s in $entries.Keys) {
             foreach ($e in $entries[$s]) {

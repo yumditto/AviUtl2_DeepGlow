@@ -170,3 +170,19 @@ python3 -I tools/emu_compare/output_samples.py docs/S26_見本.png
   - `layer:番号+` (レイヤーの効果も反映)。`e.layer_effects = False` で、使えない本体のまねをする
   - `e.on_copy(dst, src)`: 画像を写す呼び出しの中で呼ぶ関数。その中で `e.run_nested(...)` を呼ぶと、本体が (別のスレッドから) この DLL の描画をもう 1 度呼ぶ場面になる
   - `replay.attach(e, content)`: プラグインが、シェーダで書いた画像を CPU に読むとき (レイヤーの形)、ここまでの記録を lavapipe で動かした中身を渡す
+
+## 絞りの重なりと解像度 (iris_fine_check.py・iris_fine_samples.py、1.10.0)
+
+```sh
+export LUMINA_NEW_ITEMS=絞り::重なりの数,絞り::重なりの間隔,絞り::解像度   # 1.9.0 と比べるとき
+PIXELS_FORCE='グロー::種類=2' python3 -I tools/emu_compare/pixels.py random 1 60   # 絞りだけを 1.9.0 と比べる
+export REPLAY_MAX_TEXELS=200000000                                      # フルは FFT が大きいので、上限を上げる
+python3 -I tools/emu_compare/iris_check.py 18                           # 自動の解像度。重なりの数を決めた 4 場面を含む
+python3 -I tools/emu_compare/iris_fine_check.py 0/4                     # 1/2・フル。4 つに分けた 0 番目 (引数なしで全部)
+python3 -I tools/emu_compare/iris_fine_samples.py docs/S27_見本.png
+```
+
+- iris_fine_check.py が見るもの: FFT の結果 (ふつうのたたみ込みと比べる)、内側のぼかし・色収差・広い光と合わせた結果、NaN、画面全体の明るさ、
+  光の量の合計 (重なりの数・間隔・解像度を変えて 44 通り)、大きいテクスチャを作れないとき
+- 偽の D3D に足したもの: `e.texture_limit` (1 枚がこのバイト数より大きいテクスチャは、メモリ不足で作れないことにする)
+- 絞りの定数が 2320 バイトになったので、replay.py の定数の置き場を 1 回 4096 バイトにした

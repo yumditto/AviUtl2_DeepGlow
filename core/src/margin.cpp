@@ -1,5 +1,6 @@
 // オブジェクトの余白 (1.8.2)。考え方は glow_plan.hpp の「余白」
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <vector>
@@ -35,6 +36,7 @@ struct Reach {
     double gain = 0.0;     // 段の重みに掛ける強さ
     double px[2] = {1, 1}; // 作業空間の 1 画素の、キャンバスの (x, y) 方向の広がり (px)
     int levels = 0;        // 見積もる段の数 (絞りの形にする段は別に数える)
+    const std::vector<std::array<float, 3>>* weights = nullptr;  // 段の重み
 };
 
 std::vector<Reach> reaches(const GlowPlan& p, const GlowSettings& s, double dirt) {
@@ -48,10 +50,13 @@ std::vector<Reach> reaches(const GlowPlan& p, const GlowSettings& s, double dirt
         r.px[0] = std::hypot(static_cast<double>(l.warp.b[0]), static_cast<double>(l.warp.b[1]));
         r.px[1] = std::hypot(static_cast<double>(l.warp.b[2]), static_cast<double>(l.warp.b[3]));
         r.levels = std::min(levels, l.levels());
+        r.weights = &l.weights_rgb;
         out.push_back(r);
     };
     const double extra = 1.0 + dirt * std::max(finite_or(s.hints.dirt, 0.0), 0.0);
     add(p.main, finite_or(s.hints.gain, 1.0) * extra, p.iris.enabled ? p.iris.level : kMaxLevels);
+    // 絞りの重なりの数を決めたときは、内側の段の重みが違う (1.10.0)
+    if (p.iris.enabled && !p.iris.inner.empty() && !out.empty()) out.back().weights = &p.iris.inner;
     add(p.streak, s.streak.gain, kMaxLevels);
     for (const auto& r : p.rays) add(r, s.rays.gain, kMaxLevels);
     return out;
@@ -75,7 +80,7 @@ double light_of(const std::vector<Reach>& layers, const GlowSettings& s, Size sr
     for (const Reach& r : layers) {
         for (int i = 0; i < r.levels; ++i) {
             const auto ui = static_cast<std::size_t>(i);
-            const auto& w = r.layer->weights_rgb[ui];
+            const auto& w = (*r.weights)[ui];
             const double light = std::max({w[0], w[1], w[2]}) * r.gain;
             if (!(light > 0.0)) continue;
             const double sg = spread.sigma * std::ldexp(r.px[axis], i);
@@ -95,7 +100,7 @@ double soft_reach(const std::vector<Reach>& layers, const GlowSettings& s, Size 
     double reach = 0.0;
     for (const Reach& r : layers) {
         for (int i = 0; i < r.levels; ++i) {
-            const auto& w = r.layer->weights_rgb[static_cast<std::size_t>(i)];
+            const auto& w = (*r.weights)[static_cast<std::size_t>(i)];
             if (!(std::max({w[0], w[1], w[2]}) > 0.0f)) continue;
             // unshift の逆: ずらした後に届く所
             const double pos = r.layer->level_pos[static_cast<std::size_t>(i)];
@@ -109,7 +114,7 @@ double soft_reach(const std::vector<Reach>& layers, const GlowSettings& s, Size 
 
 // 絞りの形の光 (はっきり終わる) が届く距離 (px)
 double iris_end(const GlowPlan& p, const GlowSettings& s, Size src, int axis) {
-    if (!p.iris.enabled) return 0.0;
+    if (p.iris.bands.empty() && p.iris.steps.empty()) return 0.0;  // 絞りの形の光が無い
     // 核の届く範囲 + 段 j へ縮める・段 j から拡大するときのにじみ。色収差は、いちばん外側の段の位置 1 でずれるとみなす
     const double half = 0.5 * length_of(src, axis) + source_out(s);
     const float* b = p.main.warp.b;

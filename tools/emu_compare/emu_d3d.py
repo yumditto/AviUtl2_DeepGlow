@@ -406,6 +406,8 @@ class Emu:
                 ob = e.new_obj('buf', {'size': bw}); e.w64(e.arg(3), ob); return 0
             if idx == 5:  # CreateTexture2D(desc, init, out)
                 d = struct.unpack('<11I', e.mu.mem_read(e.arg(1), 44))
+                limit = getattr(e, 'texture_limit', 0)  # 1 枚がこのバイト数より大きいと、メモリ不足で作れないことにする (1.10.0)
+                if limit and d[0] * d[1] * (16 if d[4] == 2 else 8) > limit: return 0x8007000E
                 t = e.new_obj('tex', {'desc': list(d), 'w': d[0], 'h': d[1]}); e.w64(e.arg(3), t); return 0
             if idx in (7, 8):  # CreateSRV / CreateUAV (res, desc, out)
                 v = e.new_obj('srv' if idx == 7 else 'uav', {'res': e.arg(1)}); e.w64(e.arg(3), v); return 0

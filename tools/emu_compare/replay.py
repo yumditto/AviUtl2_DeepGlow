@@ -295,7 +295,7 @@ def replay(emu, content=None, read=None, upto=None):
             vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount=max(nd, 1) * 2),
             vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount=max(nd, 1) * 2),
             vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptorCount=max(nd, 1))]), None)
-    CB = 2048  # 1.5.1 の絞りの定数は 1184 バイト
+    CB = 4096  # 絞りの定数は 1.10.0 から 2320 バイト (1.5.1 は 1184)
     ubuf, umem = v.buffer(max(nd, 1) * CB, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
     up = vk.vkMapMemory(v.dev, umem, 0, max(nd, 1) * CB, 0)
     staging = []
@@ -306,7 +306,8 @@ def replay(emu, content=None, read=None, upto=None):
             ffi.memmove(p, np.ascontiguousarray(data).tobytes(), data.nbytes)
             vk.vkUnmapMemory(v.dev, m)
             staging.append((im, b))
-    rb_size = out_img['w'] * out_img['h'] * 8
+    wide = out_img['fmt'] == vk.VK_FORMAT_R32G32B32A32_SFLOAT  # FFT の途中の画像 (1.10.0)
+    rb_size = out_img['w'] * out_img['h'] * (16 if wide else 8)
     rbuf, rmem = v.buffer(rb_size, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
 
     cmd = vk.vkAllocateCommandBuffers(v.dev, vk.VkCommandBufferAllocateInfo(
@@ -397,7 +398,7 @@ def replay(emu, content=None, read=None, upto=None):
     vk.vkDestroyFence(v.dev, fence, None)
     vk.vkUnmapMemory(v.dev, umem)
     p = vk.vkMapMemory(v.dev, rmem, 0, rb_size, 0)
-    out = np.frombuffer(bytes(p[0:rb_size]), np.float16).reshape(out_img['h'], out_img['w'], 4).astype(np.float32)
+    out = np.frombuffer(bytes(p[0:rb_size]), np.float32 if wide else np.float16).reshape(out_img['h'], out_img['w'], 4).astype(np.float32)
     vk.vkUnmapMemory(v.dev, rmem)
     vk.vkFreeCommandBuffers(v.dev, v.pool, 1, [cmd])
     vk.vkDestroyDescriptorPool(v.dev, dpool, None)

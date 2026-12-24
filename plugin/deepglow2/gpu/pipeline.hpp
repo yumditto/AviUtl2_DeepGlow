@@ -145,6 +145,8 @@ public:
     GuardMode guard_mode() const { return guard_mode_; }
     GpuTimer& timer() { return timer_; }
     const TexturePool& pool() const { return pool_; }
+    // 最後の prepare で、絞りを細かい段で計算した計画 (1.10.0。診断用)
+    const IrisFine& fine() const { return fine_; }
 
     // 診断: 本体の画像の 1 画素を CPU に読む (R16G16B16A16_FLOAT のときだけ。GPU を待つので診断のときだけ使う)
     bool read_pixel(ID3D11Texture2D* src, int x, int y, float rgba[4], std::wstring& error);
@@ -185,6 +187,13 @@ private:
     bool ensure_iris_shape(ID3D11DeviceContext* ctx, const IrisShape* shape, std::uint64_t id, std::wstring& error);
     PoolTexture* run_iris(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisPlan& ip, PoolTexture* src,
                           const PixelRect& rect, const LayerRun& run, PoolTexture** wide_out, int wide_at, std::wstring& error);
+    // 絞りを細かい段で計算する (1.10.0): 段の画像 src を、計画 f の大きさの FFT でたたみ込む。戻り値は光の届く範囲 (f.out) の大きさの光
+    bool ensure_fine(bool image, std::wstring& error);
+    PoolTexture* run_fine(ID3D11DeviceContext* ctx, const IrisFine& f, PoolTexture* src, std::wstring& error);
+    // その光 shaped に内側の段の光 inner (無ければ null) を足して、段の大きさにする。色収差 (ずらし) もここでかける。
+    // wide_out があれば広い光も作る (part = 段 wide_at から外のぼかし。無ければ null)
+    PoolTexture* merge_fine(ID3D11DeviceContext* ctx, const GlowLayer& layer, const IrisFine& f, PoolTexture* shaped, PoolTexture* inner,
+                            PoolTexture* part, const LayerRun& run, PoolTexture** wide_out, int wide_at, std::wstring& error);
     bool make_srv(ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& srv, const wchar_t* what, std::wstring& error);
     // 書き込み先 (大きさは canvas のはず) の UAV
     bool make_dst_uav(ID3D11Texture2D* dst, Size canvas, ComPtr<ID3D11UnorderedAccessView>& uav, std::wstring& error);
@@ -203,6 +212,10 @@ private:
     // 画像の形 (1.8.0)
     ComPtr<ID3D11ComputeShader> cs_iris_kernel_image_;
     bool iris_image_failed_ = false;
+    // 細かい段での計算 (1.10.0)。使うときに初めて作る
+    ComPtr<ID3D11ComputeShader> cs_fine_fft_, cs_fine_multiply_, cs_fine_merge_, cs_fine_kernel_, cs_fine_kernel_image_;
+    std::wstring fine_error_;             // 作れなかった理由 (同じデバイスでは作り直さない)
+    double fine_limit_ = kFineMaxArea;    // FFT の画素数の上限。GPU のメモリが足りなければ下げる
     // 別のレイヤーの形と、表示「絞りの形」(1.9.0)
     ComPtr<ID3D11ComputeShader> cs_iris_reduce_, cs_iris_view_;
     std::wstring iris_reduce_error_, iris_view_error_;  // 作れなかった理由 (同じデバイスでは作り直さない)
@@ -231,6 +244,9 @@ private:
     PoolTexture* canvas0_ = nullptr; // キャンバスの段 0 (光の元。計算のリニア)
     PoolTexture* glow_ = nullptr;    // 丸いグロー (top 段。段 0 を合成で作るときは段 1 の足し上げ)
     int glow_level_ = 0;             // glow_ の段
+    IrisFine fine_;                  // 絞りを細かい段で計算する計画 (1.10.0。使わなければ enabled = false)
+    bool glow_canvas_ = false;       // glow_ と wide_ は作業空間ではなくキャンバスの上にある (1.10.0)
+    std::array<float, 3> weight0_{}; // 段 0 を合成で作るときの重み
     PixelRect src_rect_;                  // S16: キャンバスの段 0 で光の元が 0 でないかもしれない範囲
     PixelRect fuse_act_;                  // S16: 合成で段 0 を作るときに、段 0 のぼかしを読む範囲
     PoolTexture* streak_ = nullptr;  // 筋

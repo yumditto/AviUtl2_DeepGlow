@@ -48,7 +48,7 @@
 
 using namespace deepglow::win;
 
-#define DG_VERSION L"1.9.0"
+#define DG_VERSION L"1.10.0"
 #define DG_LOG L"[LuminousGlow] "
 
 #ifdef DEEPGLOW_NO_BUTTONS
@@ -162,6 +162,11 @@ auto iris_round = FILTER_ITEM_TRACK(L"絞り::丸み", 0.0, 0.0, 100.0, 0.1);
 auto iris_rotation = FILTER_ITEM_TRACK(L"絞り::回転", 0.0, -360.0, 360.0, 0.01);
 // 1.5.1: 0 で 1.5.0 と同じ。上げると、光の外側に縁のくっきりした絞りの形が出る
 auto iris_edge = FILTER_ITEM_TRACK(L"絞り::輪郭のくっきり", 0.0, 0.0, 100.0, 0.1);
+// 1.10.0: 重なりの数 0 = 自動 (半径に合わせて 2 倍おき。1.9.0 までと同じ)。間隔は数を決めたときだけ効く
+auto iris_count = FILTER_ITEM_TRACK(L"絞り::重なりの数", 0.0, 0.0, 32.0, 1.0);
+auto iris_spacing = FILTER_ITEM_TRACK(L"絞り::重なりの間隔", 50.0, 0.0, 100.0, 0.1);
+FILTER_ITEM_SELECT::ITEM iris_detail_list[] = {{L"自動 (軽い)", 0}, {L"1/2", 1}, {L"フル (元の解像度)", 2}, {nullptr, 0}};
+auto iris_detail = FILTER_ITEM_SELECT(L"絞り::解像度", 0, iris_detail_list);
 FILTER_ITEM_SELECT::ITEM blend_mode_list[] = {{L"加算", 0}, {L"スクリーン", 1}, {L"比較(明)", 2}, {nullptr, 0}};
 auto blend_mode = FILTER_ITEM_SELECT(L"合成モード", 0, blend_mode_list);
 // 減衰は指数・絞りで使う (1.5.0 で「指数のときだけ」から「ガウスでないとき」に)
@@ -176,6 +181,9 @@ auto hide_88 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤーの指定", L"絞り:
 auto hide_89 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤー", L"絞り::形", Op::NOT_EQUAL, 2);
 auto hide_90 = FILTER_ITEM_HIDE_RULE(L"絞り::レイヤーの効果も使う", L"絞り::形", Op::NOT_EQUAL, 2);
 auto hide_91 = FILTER_ITEM_HIDE_RULE(L"絞り::形の取り方", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_107 = FILTER_ITEM_HIDE_RULE(L"絞り::重なりの数", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_108 = FILTER_ITEM_HIDE_RULE(L"絞り::重なりの間隔", L"グロー::種類", Op::NOT_EQUAL, 2);
+auto hide_109 = FILTER_ITEM_HIDE_RULE(L"絞り::解像度", L"グロー::種類", Op::NOT_EQUAL, 2);
 #ifndef DEEPGLOW_NO_BUTTONS
 auto hide_85 = FILTER_ITEM_HIDE_RULE(L"絞り::形の画像", L"絞り::形", Op::NOT_EQUAL, 1);
 auto hide_86 = FILTER_ITEM_HIDE_RULE(L"絞り::羽根の数", L"絞り::形", Op::GREATER, 0);
@@ -493,7 +501,8 @@ void* items[] = {
     DG_BUTTON(&preset_save) DG_PRESET(&hide_81)
     &group_glow, &glow_mode, &radius, &radius_r, &radius_g, &radius_b, &exposure, &reveal_amount, &falloff,
     &iris_shape, &iris_file, &iris_ref, &iris_layer, &iris_effects, &iris_source, &iris_blades, &iris_round, &iris_rotation, &iris_edge,
-    &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, &hide_80, &hide_83, &hide_84, &hide_88, &hide_89, &hide_90, &hide_91,
+    &iris_count, &iris_spacing, &iris_detail, &blend_mode, &hide_1, &hide_77, &hide_78, &hide_79, &hide_80, &hide_83, &hide_84, &hide_88,
+    &hide_89, &hide_90, &hide_91, &hide_107, &hide_108, &hide_109,
     DG_HIDE2(&hide_85) DG_HIDE2(&hide_86) DG_HIDE2(&hide_92) DG_HIDE2(&hide_93) DG_HIDE2(&hide_94) DG_HIDE2(&hide_95) DG_BUTTON(&reset_glow)
     &group_input, &threshold_mode, &threshold, &threshold_soft, &saturation_bias, &mask_mode, &mask_ref,
     &mask_layer, &mask_effects, &mask_pos, &mask_invert, &hide_2, &hide_3, &hide_4, &hide_5, &hide_96, DG_BUTTON(&reset_input)
@@ -908,7 +917,25 @@ private:
     std::vector<Saved> saved_;
 };
 
-// 状態が変わったときだけ、種別・大きさ・段数・余白をログに出す
+// 前と違うときだけ、診断の内容をログに出す。kind = 内容の種類 (エフェクトの番号と組にして覚える)
+void log_if_changed(FILTER_PROC_VIDEO* video, std::int64_t kind, const std::wstring& text) {
+    auto& last = g_last_diag[video->object->effect_id ^ kind];
+    if (last == text) return;
+    last = text;
+    log_info(DG_LOG L"%ls", text.c_str());
+}
+
+// 絞りを細かい段で計算したとき (1.10.0) の、段と FFT の大きさ
+void log_fine_if_changed(FILTER_PROC_VIDEO* video, const deepglow::IrisFine& f) {
+    wchar_t buf[300] = L"絞りの解像度: 自動の細かさ";
+    if (f.enabled)
+        std::swprintf(buf, 300, L"絞りの解像度: %ls=%d %dx%d FFT=%dx%d 光の元=%dx%d 光の範囲=%dx%d", f.canvas ? L"キャンバス 段" : L"段", f.level,
+                      f.size.width, f.size.height, f.plan.nx, f.plan.ny, f.source.x1 - f.source.x0, f.source.y1 - f.source.y0,
+                      f.out.x1 - f.out.x0, f.out.y1 - f.out.y0);
+    log_if_changed(video, 0x66696e65LL, buf);
+}
+
+// 種別・大きさ・段数・余白
 void log_diag_if_changed(FILTER_PROC_VIDEO* video, ID3D11Texture2D* src, bool is_filter, const deepglow::GlowPlan& plan) {
     wchar_t buf[900];
     std::swprintf(buf, 900,
@@ -921,11 +948,7 @@ void log_diag_if_changed(FILTER_PROC_VIDEO* video, ID3D11Texture2D* src, bool is
                   plan.streak.warp.taps, static_cast<unsigned long>(plan.streak.weights.size()),
                   static_cast<unsigned long>(plan.rays.size()), radius.value, plan.iris.enabled ? plan.iris.level : -1,
                   plan.iris.nx, plan.iris.ny, static_cast<unsigned long>(plan.iris.bands.size()));
-    std::wstring text = buf;
-    auto& last = g_last_diag[video->object->effect_id];
-    if (last == text) return;
-    last = text;
-    log_info(DG_LOG L"%ls", text.c_str());
+    log_if_changed(video, 0, buf);
 }
 
 deepglow::ObjectPose pose_of(FILTER_PROC_VIDEO* video, OBJECT_HANDLE handle) {
@@ -1058,6 +1081,9 @@ void process_video(FILTER_PROC_VIDEO* video) {
     settings.iris.roundness = iris_round.value / 100.0;
     settings.iris.rotation_deg = iris_rotation.value;
     settings.iris.edge = iris_edge.value / 100.0;
+    settings.iris.count = static_cast<int>(std::lround(std::clamp(iris_count.value, 0.0, static_cast<double>(deepglow::kIrisMaxSteps))));
+    settings.iris.spacing = iris_spacing.value / 100.0;
+    settings.iris.detail = static_cast<deepglow::IrisDetail>(std::clamp(iris_detail.value, 0, 2));
     // 画像の形 (1.8.0)・別のレイヤーの形 (1.9.0)。使えなければ多角形で描く
     deepglow::win::IrisImage iris_image;
     if (settings.mode == deepglow::GlowMode::Iris && iris_shape.value != 0) {
@@ -1259,13 +1285,7 @@ void process_video(FILTER_PROC_VIDEO* video) {
         gp.mask_luma = mask_mode.value == 2;
         gp.mask_invert = mask_invert.value;
         if (!gp.mask) log_error_once(L"入力マスク: " + mask_note);
-        if (diag_log.value) {
-            auto& last = g_last_diag[video->object->effect_id ^ 0x6d61736bLL];
-            if (last != mask_note) {
-                last = mask_note;
-                log_info(DG_LOG L"入力マスク: %ls", mask_note.c_str());
-            }
-        }
+        if (diag_log.value) log_if_changed(video, 0x6d61736bLL, L"入力マスク: " + mask_note);
     }
     // レンズダート。別のレイヤー (1.9.0) は、写す間に中でこの効果が呼ばれることがあるので、必ず prepare より前に写す
     CompositeParams cp;
@@ -1344,6 +1364,7 @@ void process_video(FILTER_PROC_VIDEO* video) {
     const bool prepared = gpu.prepare(src.Get(), gp, error);
     if (!gpu.notice().empty()) log_error_once(gpu.notice());  // 絞りを指数で代わりに描いた、など (1.5.0)
     if (!prepared) return log_error_once(error);
+    if (diag_log.value && plan.iris_detail != deepglow::IrisDetail::Auto) log_fine_if_changed(video, gpu.fine());
     const ComPtr<ID3D11Texture2D> dst = make_dst();
     const double exposure_k = std::exp2(exposure.value);
     cp.gain = static_cast<float>(exposure_k * light_gain);
